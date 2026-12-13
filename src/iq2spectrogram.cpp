@@ -15,6 +15,7 @@
 #include "dsp_math.hpp"
 #include "cufft_interop.hpp"
 #include "sycl_util.hpp"
+#include "cuda_mem.hpp"
 #include <sycl/sycl.hpp>
 #include <cufft.h>
 #include <cuda_runtime.h>
@@ -47,7 +48,9 @@ struct Args {
   bool   plot = true;
   std::string viewer;     // path to view_spec.py; auto-located if empty
   std::string python = "python3";
-  long   chunk_mb = 256;  // target GPU memory per chunk; controls streaming granularity
+  // Target GPU memory per chunk, controlling streaming granularity.
+  // 0 => auto-size from free VRAM (see main()); --chunk-mb overrides.
+  long   chunk_mb = 0;
 };
 
 void usage(const char* prog) {
@@ -63,8 +66,9 @@ void usage(const char* prog) {
     "      --viewer PATH    path to view_spec.py (default: auto-detected next to this binary)\n"
     "      --python PATH    python interpreter to invoke (default: python3)\n"
     "      --chunk-mb MB    stream this many MB of GPU memory worth of frames at a time\n"
-    "                       (default 256; large files are processed in bounded chunks so\n"
-    "                       neither host RAM nor GPU VRAM has to hold the whole spectrogram)\n",
+    "                       (default: auto-sized from free VRAM; large files are processed\n"
+    "                       in bounded chunks so neither host RAM nor GPU VRAM has to hold\n"
+    "                       the whole spectrogram)\n",
     prog);
 }
 
@@ -158,8 +162,8 @@ bool validate_args(const Args& a) {
             a.datatype.c_str());
     return false;
   }
-  if (a.chunk_mb <= 0) {
-    fprintf(stderr, "--chunk-mb must be positive\n");
+  if (a.chunk_mb < 0) {
+    fprintf(stderr, "--chunk-mb must be positive (0 auto-sizes it from free VRAM)\n");
     return false;
   }
   return true;
@@ -215,8 +219,28 @@ int main(int argc, char** argv) {
 
   const int NFFT = a.nfft, HOP = a.hop;
 
-  sycl::queue q = cufft_util::make_inorder_queue();
+  sycl::queue q = sycl_util::make_inorder_queue();
   if (!cufft_util::require_cuda_backend(q)) return 1;
+
+  // --chunk-mb 0 (the default) auto-sizes the chunk budget from currently-
+  // free VRAM instead of a fixed constant, so a GPU with more room (e.g. a
+  // desktop RTX 40-series card vs. this repo's original 8GB laptop 2070)
+  // automatically gets bigger, more efficient chunks without the user
+  // having to tune the flag by hand. Conservative by design: an eighth of
+  // free memory, clamped to a sane range, leaves headroom for the cuFFT
+  // plan's own internal workspace (not accounted for by resolve_chunk_frames)
+  // and anything else sharing the GPU.
+  if (a.chunk_mb == 0) {
+    size_t free_bytes = 0, total_bytes = 0;
+    cuda_mem::query(&free_bytes, &total_bytes);
+    if (free_bytes != 0) {
+      long auto_mb = (long)(free_bytes / 8 / (1024 * 1024));
+      a.chunk_mb = std::clamp(auto_mb, 128L, 2048L);
+      printf("auto-sized --chunk-mb to %ld (%.1f GB free VRAM)\n", a.chunk_mb, free_bytes / 1e9);
+    } else {
+      a.chunk_mb = 256; // query unavailable -- fall back to the old static default
+    }
+  }
 
   // --- Size the job from the file length alone (no full-file read yet) ---
   std::ifstream f(a.input, std::ios::binary | std::ios::ate);
@@ -241,18 +265,25 @@ int main(int argc, char** argv) {
          chunk_frames, a.chunk_mb, nchunks);
 
   // --- Device + host buffers, sized for the largest chunk and reused
-  // across chunks (the final chunk just uses a prefix of them). ---
+  // across chunks (the final chunk just uses a prefix of them). Host raw
+  // buffers are double-buffered (2 slots) so the next chunk's disk read can
+  // run concurrently with the current chunk's GPU compute -- see the
+  // pipelined loop below. The device buffers don't need doubling: the
+  // in-order queue already serializes all GPU work onto one stream, so
+  // reusing them costs no correctness and would gain no extra overlap. ---
   cufftComplex* d_batch = sycl_util::malloc_device_checked<cufftComplex>(chunk_frames*(size_t)NFFT, q, "d_batch");
   float*        d_spec  = sycl_util::malloc_device_checked<float>(chunk_frames*(size_t)NFFT, q, "d_spec");
   int16_t* d_raw_i16 = nullptr; float* d_raw_f32 = nullptr;
-  std::vector<int16_t> raw_i16;
-  std::vector<float>   raw_f32;
+  std::vector<int16_t> raw_i16[2];
+  std::vector<float>   raw_f32[2];
   const bool is_ci16 = (a.datatype == "ci16_le");
   if (is_ci16) {
-    raw_i16.resize(max_samples_per_chunk * 2);
+    raw_i16[0].resize(max_samples_per_chunk * 2);
+    raw_i16[1].resize(max_samples_per_chunk * 2);
     d_raw_i16 = sycl_util::malloc_device_checked<int16_t>(max_samples_per_chunk*2, q, "d_raw_i16");
   } else {
-    raw_f32.resize(max_samples_per_chunk * 2);
+    raw_f32[0].resize(max_samples_per_chunk * 2);
+    raw_f32[1].resize(max_samples_per_chunk * 2);
     d_raw_f32 = sycl_util::malloc_device_checked<float>(max_samples_per_chunk*2, q, "d_raw_f32");
   }
   std::vector<float> spec_chunk(chunk_frames * (size_t)NFFT);
@@ -263,12 +294,17 @@ int main(int argc, char** argv) {
   std::ofstream bin_out(bin_path, std::ios::binary);
   if (!bin_out) { fprintf(stderr, "cannot write %s\n", bin_path.string().c_str()); return 1; }
 
-  // One implementation of "read chunk from disk -> upload -> fused framing +
-  // decode + Hann window", instantiated for both raw sample types; the only
-  // per-type difference is dsp::decode_sample's overload.
-  auto stage_chunk = [&](auto& host_raw, auto* d_raw,
-                         size_t samples_here, size_t frames_here) -> bool {
-    using Raw = std::remove_pointer_t<decltype(d_raw)>;
+  auto frames_for_chunk = [&](size_t c) {
+    size_t f0 = c * chunk_frames;
+    return std::min(chunk_frames, nframes - f0);
+  };
+
+  // Read one chunk's raw samples from disk into host_raw. Pure CPU/disk
+  // work with no GPU calls, so it's safe to run while a *different* slot's
+  // GPU work (submitted but not yet waited on) is still in flight.
+  auto read_chunk = [&](auto& host_raw, size_t chunk_idx, size_t samples_here) -> bool {
+    using Raw = typename std::remove_reference_t<decltype(host_raw)>::value_type;
+    f.seekg((std::streamoff)cli::chunk_start_sample(chunk_idx * chunk_frames, HOP) * bytes_per_sample);
     const size_t want_bytes = samples_here * 2 * sizeof(Raw);
     f.read(reinterpret_cast<char*>(host_raw.data()), want_bytes);
     if (!f || (size_t)f.gcount() != (size_t)want_bytes) {
@@ -276,7 +312,19 @@ int main(int argc, char** argv) {
               a.input.c_str(), want_bytes, (ssize_t)f.gcount());
       return false;
     }
-    q.memcpy(d_raw, host_raw.data(), want_bytes).wait();
+    return true;
+  };
+
+  // Submit one chunk's GPU work (H2D upload -> fused framing/decode/Hann
+  // window -> batched cuFFT -> magnitude/fftshift) without waiting. The
+  // queue is in-order, so these still execute on the GPU in submission
+  // order; not waiting here is what lets the host read the *next* chunk
+  // from disk (read_chunk, above) concurrently with this chunk's compute.
+  auto launch_chunk = [&](auto& host_raw, auto* d_raw, size_t samples_here, size_t frames_here,
+                          cufftHandle plan, cufftResult* status) {
+    using Raw = std::remove_pointer_t<decltype(d_raw)>;
+    const size_t want_bytes = samples_here * 2 * sizeof(Raw);
+    q.memcpy(d_raw, host_raw.data(), want_bytes);
     q.parallel_for(sycl::range<2>{frames_here, (size_t)NFFT}, [=](sycl::id<2> id){
       size_t fr = id[0], n = id[1];
       size_t s  = fr*HOP + n;
@@ -285,40 +333,8 @@ int main(int argc, char** argv) {
       cc.x = dsp::decode_sample(d_raw[2*s])   * w;
       cc.y = dsp::decode_sample(d_raw[2*s+1]) * w;
       d_batch[fr*NFFT + n] = cc;
-    }).wait();
-    return true;
-  };
-
-  // cuFFT plan, reused across chunks: every chunk has `chunk_frames` frames
-  // except possibly the last, so at most two plans are ever created.
-  cufftHandle plan;
-  int planned_batch = 0;
-
-  for (size_t c = 0; c < nchunks; ++c) {
-    size_t f0 = c * chunk_frames;
-    size_t frames_here = std::min(chunk_frames, nframes - f0);
-    size_t samples_here = cli::chunk_sample_count(frames_here, HOP, NFFT);
-
-    // Chunks overlap by NFFT-HOP samples at their boundary; re-reading that
-    // small overlap from disk (via an absolute seek) is simpler than
-    // carrying it over by hand and, for realistic chunk sizes, negligible
-    // I/O overhead.
-    f.seekg((std::streamoff)cli::chunk_start_sample(f0, HOP) * bytes_per_sample);
-
-    bool ok = is_ci16 ? stage_chunk(raw_i16, d_raw_i16, samples_here, frames_here)
-                      : stage_chunk(raw_f32, d_raw_f32, samples_here, frames_here);
-    if (!ok) return 1;
-
-    // --- Batched cuFFT via interop ---
-    if ((int)frames_here != planned_batch) {
-      if (planned_batch != 0) cufftDestroy(plan);
-      CUFFT_CHECK(cufftPlan1d(&plan, NFFT, CUFFT_C2C, (int)frames_here));
-      planned_batch = (int)frames_here;
-    }
-    cufftResult fft_status = CUFFT_SUCCESS;
-    cufft_util::enqueue_exec_c2c_forward(q, plan, d_batch, &fft_status);
-
-    // --- Magnitude (dB) + fftshift, 2D range ---
+    });
+    cufft_util::enqueue_exec_c2c_forward(q, plan, d_batch, status);
     q.parallel_for(sycl::range<2>{frames_here, (size_t)NFFT}, [=](sycl::id<2> id){
       size_t fr = id[0], k = id[1];
       cufftComplex cc = d_batch[fr*NFFT + k];
@@ -327,6 +343,47 @@ int main(int argc, char** argv) {
       size_t ks = (k + NFFT/2) % NFFT;    // fftshift: DC -> center
       d_spec[fr*NFFT + ks] = db;
     });
+  };
+
+  // cuFFT plan, reused across chunks: every chunk has `chunk_frames` frames
+  // except possibly the last, so at most two plans are ever created.
+  cufftHandle plan;
+  int planned_batch = 0;
+
+  // Prime the pipeline: read chunk 0 before the loop starts so iteration 0
+  // has something to launch.
+  {
+    size_t samples0 = cli::chunk_sample_count(frames_for_chunk(0), HOP, NFFT);
+    bool ok = is_ci16 ? read_chunk(raw_i16[0], 0, samples0) : read_chunk(raw_f32[0], 0, samples0);
+    if (!ok) return 1;
+  }
+
+  int cur = 0;
+  for (size_t c = 0; c < nchunks; ++c) {
+    size_t f0 = c * chunk_frames;
+    size_t frames_here = frames_for_chunk(c);
+    size_t samples_here = cli::chunk_sample_count(frames_here, HOP, NFFT);
+
+    if ((int)frames_here != planned_batch) {
+      if (planned_batch != 0) cufftDestroy(plan);
+      CUFFT_CHECK(cufftPlan1d(&plan, NFFT, CUFFT_C2C, (int)frames_here));
+      planned_batch = (int)frames_here;
+    }
+
+    cufftResult fft_status = CUFFT_SUCCESS;
+    if (is_ci16) launch_chunk(raw_i16[cur], d_raw_i16, samples_here, frames_here, plan, &fft_status);
+    else         launch_chunk(raw_f32[cur], d_raw_f32, samples_here, frames_here, plan, &fft_status);
+
+    // Read the next chunk from disk now, while the GPU work just submitted
+    // above runs in the background.
+    int next = 1 - cur;
+    if (c + 1 < nchunks) {
+      size_t samples_next = cli::chunk_sample_count(frames_for_chunk(c + 1), HOP, NFFT);
+      bool ok = is_ci16 ? read_chunk(raw_i16[next], c + 1, samples_next)
+                        : read_chunk(raw_f32[next], c + 1, samples_next);
+      if (!ok) return 1;
+    }
+
     q.wait();
     if (fft_status != CUFFT_SUCCESS) {
       fprintf(stderr, "cuFFT error %d executing chunk %zu\n", fft_status, c+1);
@@ -336,6 +393,8 @@ int main(int argc, char** argv) {
     q.memcpy(spec_chunk.data(), d_spec, frames_here*(size_t)NFFT*sizeof(float)).wait();
     bin_out.write(reinterpret_cast<char*>(spec_chunk.data()), frames_here*(size_t)NFFT*sizeof(float));
     printf("chunk %zu/%zu: frames %zu..%zu\n", c+1, nchunks, f0, f0+frames_here);
+
+    cur = next;
   }
   bin_out.close();
   if (!bin_out) { fprintf(stderr, "write to %s failed\n", bin_path.string().c_str()); return 1; }

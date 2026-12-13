@@ -18,7 +18,7 @@ int main() {
   constexpr float PI    = 3.14159265358979323846f;
   constexpr int   K0    = 100;
 
-  sycl::queue q = cufft_util::make_inorder_queue();
+  sycl::queue q = sycl_util::make_inorder_queue();
   if (!cufft_util::require_cuda_backend(q)) return 1;
 
   const size_t total = size_t(NFFT) * BATCH;

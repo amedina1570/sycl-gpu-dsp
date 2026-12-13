@@ -51,14 +51,48 @@ Options: `--nfft`, `--hop`, `--fs`, `--fc`, `--datatype`, `-o/--out PREFIX`,
 
 `iq2spectrogram` streams the input in bounded chunks rather than loading the
 whole file and building one giant batched cuFFT call: it sizes chunks off
-`--chunk-mb` (default 256 MB of GPU memory per chunk; raise it for fewer,
-larger chunks and more throughput if your GPU has room, lower it if you're
-memory-constrained) and appends each chunk's rows straight to the output
-`.bin`, so host RAM and GPU VRAM usage stay flat regardless of file size — a
-multi-hundred-GB recording processes the same way a 10 MB one does, just
-slower. The viewer (`view/view_spec.py`) memory-maps the `.bin` and
-max-hold-decimates it down to the figure's pixel width instead of loading it
-whole, so plotting a huge spectrogram doesn't itself blow out RAM.
+`--chunk-mb` (default: auto-sized to an eighth of currently-free GPU memory,
+clamped to a 128–2048 MB range, so a GPU with more room — e.g. a desktop
+RTX 40-series card vs. a tighter 8GB laptop GPU — automatically gets bigger,
+more efficient chunks with no tuning; pass `--chunk-mb` explicitly to
+override, raising it for fewer, larger chunks and more throughput if your
+GPU has room, lowering it if you're memory-constrained) and appends each
+chunk's rows straight to the output `.bin`, so host RAM and GPU VRAM usage
+stay flat regardless of file size — a multi-hundred-GB recording processes
+the same way a 10 MB one does, just slower. The viewer (`view/view_spec.py`)
+memory-maps the `.bin` and max-hold-decimates it down to the figure's pixel
+width instead of loading it whole, so plotting a huge spectrogram doesn't
+itself blow out RAM.
+
+For interactive inspection, run the no-server matplotlib viewer on the
+`.json` sidecar:
+
+    python3 view/view_spec_interactive.py recording_spectrogram.json
+
+It renders one bounded viewport at a time from the memory-mapped `.bin`, so
+zooming, panning, display filters, and two-point time/frequency measurements
+do not require loading the whole spectrogram into Python. Very large
+full-file views open as a fast sampled overview first; zoomed-in regions
+automatically switch back to max-hold decimation. Use the matplotlib
+toolbar (including box-zoom) or mouse wheel to navigate, or type a value
+into the "Jump to time (s)"/"Jump to freq (MHz)" boxes below the side panel
+to recenter the view there directly; the side panel (click an item to
+select it) chooses frequency reduction, filters, and colormaps, and its
+"Reset view" button (or `r`) returns to the full spectrogram. The default
+`sample` reducer keeps the view closer to the static PNG by avoiding
+frequency max-hold saturation; `mean` smooths across frequency bins, and
+`peak` preserves narrow bursts at the cost of a hotter/noisier display.
+`[`/`]` and `{`/`}` tune the display percentile range. `c`, `f`, and `g`
+also cycle colormaps, filters, and frequency reducers from the keyboard.
+
+For faster large-file overviews, build a small cache once:
+
+    python3 view/view_spec_interactive.py recording_spectrogram.json --build-overview
+
+The cache is saved next to the sidecar as
+`<stem>_overview_t1024_f8_sample.npz`; later runs load it automatically.
+Use `--overview-reduce peak` when you specifically want a peak-preserving
+cache for burst hunting.
 
 ### From a CSV capture
 

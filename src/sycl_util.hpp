@@ -11,10 +11,30 @@
 #include <sycl/sycl.hpp>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 /// @namespace sycl_util
 /// @brief Small SYCL-related helpers shared across the device-side programs.
 namespace sycl_util {
+
+/// Construct the in-order queue every program in this repo uses: it logs
+/// (rather than silently drops) asynchronous SYCL exceptions -- a failed
+/// kernel or copy is otherwise invisible, since `q.wait()` alone does not
+/// rethrow async errors.
+/// @return A new in-order queue with an async exception handler installed.
+inline sycl::queue make_inorder_queue() {
+  return sycl::queue{
+      [](sycl::exception_list exceptions) {
+        for (const std::exception_ptr& e : exceptions) {
+          try {
+            std::rethrow_exception(e);
+          } catch (const sycl::exception& ex) {
+            std::fprintf(stderr, "asynchronous SYCL exception: %s\n", ex.what());
+          }
+        }
+      },
+      sycl::property::queue::in_order{}};
+}
 
 /// Allocate device USM, exiting with a clear message instead of returning
 /// `nullptr` on failure.
