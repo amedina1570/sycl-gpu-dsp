@@ -15,6 +15,7 @@ import time
 import numpy as np
 os.environ.setdefault('MPLCONFIGDIR', '/tmp/matplotlib')
 import matplotlib.pyplot as plt
+from matplotlib.widgets import TextBox, Button
 
 
 CMAPS = ['viridis', 'plasma', 'inferno', 'magma', 'turbo', 'gray']
@@ -274,15 +275,31 @@ class Viewer:
         self.ax.set_ylabel('Frequency (MHz)' if store.fc else 'Frequency offset (MHz)')
         self.ax.set_title(f'{store.bin_path.name} ({store.nframes} frames x {store.nfft} bins)')
 
-        self.status = self.fig.text(0.08, 0.035, '', family='monospace', fontsize=9)
-        self.measure = self.fig.text(0.49, 0.035, 'Click two points to measure', family='monospace', fontsize=9)
+        # Stacked vertically (rather than splitting status/measure onto the
+        # same row) so a long status string can never run into the measure
+        # text -- that happened with the original side-by-side layout.
+        self.status = self.fig.text(0.08, 0.06, '', family='monospace', fontsize=9)
+        self.measure = self.fig.text(0.08, 0.035, 'Click two points to measure', family='monospace', fontsize=9)
         self.help = self.fig.text(
             0.08, 0.005,
-            'toolbar/mouse wheel: zoom/pan   c: colormap   f: filter   g: reducer   [ ]: low pct   { }: high pct   r: reset',
+            'toolbar/wheel: zoom/pan   click panel at right: reducer/filter/colormap   '
+            'c/f/g: cycle them   [ ]/{ }: pct   r: reset',
             family='monospace', fontsize=8, color='0.45')
         self.panel = self.fig.add_axes([0.83, 0.13, 0.14, 0.80])
         self.panel.set_axis_off()
         self.panel_items = []
+
+        # Jump-to-time/frequency boxes + a clickable reset button, below the
+        # panel's own column so they don't compete with its click-to-select
+        # items for vertical space.
+        self.fig.text(0.83, 0.115, 'Jump to time (s)', fontsize=8, color='0.45')
+        self.time_box = TextBox(self.fig.add_axes([0.83, 0.078, 0.14, 0.032]), '')
+        self.time_box.on_submit(self.jump_to_time)
+        self.fig.text(0.83, 0.068, 'Jump to freq (MHz)', fontsize=8, color='0.45')
+        self.freq_box = TextBox(self.fig.add_axes([0.83, 0.031, 0.14, 0.032]), '')
+        self.freq_box.on_submit(self.jump_to_freq)
+        self.reset_btn = Button(self.fig.add_axes([0.83, 0.0, 0.14, 0.028]), 'Reset view')
+        self.reset_btn.on_clicked(self.reset)
 
         data, extent, info = self.render_data(0.0, store.duration_s, store.freq_min_mhz, store.freq_max_mhz)
         self.image = self.ax.imshow(data.T, extent=extent, aspect='auto', origin='lower',
@@ -368,9 +385,6 @@ class Viewer:
         self.panel.text(0.02, y, f'high [{self.vmax_pct:g}%]  {{ / }}',
                         transform=self.panel.transAxes, fontsize=9, family='monospace',
                         color='0.75', va='top')
-        y -= 0.07
-        self.panel.text(0.02, y, 'r reset view', transform=self.panel.transAxes,
-                        fontsize=9, family='monospace', color='0.75', va='top')
 
     def redraw_from_axes(self):
         if self._updating:
@@ -427,6 +441,24 @@ class Viewer:
         self.measure.set_text('Click two points to measure')
         self.redraw(0.0, self.store.duration_s, self.store.freq_min_mhz, self.store.freq_max_mhz)
 
+    def jump_to_time(self, text):
+        try:
+            t = float(text)
+        except ValueError:
+            return
+        x0, x1 = self.ax.get_xlim()
+        half = (x1 - x0) / 2.0
+        self.redraw(t - half, t + half, *self.ax.get_ylim())
+
+    def jump_to_freq(self, text):
+        try:
+            f_mhz = float(text)
+        except ValueError:
+            return
+        y0, y1 = self.ax.get_ylim()
+        half = (y1 - y0) / 2.0
+        self.redraw(*self.ax.get_xlim(), f_mhz - half, f_mhz + half)
+
     def on_click(self, event):
         if getattr(event, 'inaxes', None) == self.panel:
             self.on_panel_click(event)
@@ -461,6 +493,8 @@ class Viewer:
         self.redraw(t0, t1, f0, f1)
 
     def on_key(self, event):
+        if self.time_box.capturekeystrokes or self.freq_box.capturekeystrokes:
+            return  # typing in a jump-to box; don't also treat keys as shortcuts
         if event.key == 'r':
             self.reset()
         elif event.key == 'f':

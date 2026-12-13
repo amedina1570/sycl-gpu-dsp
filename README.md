@@ -74,13 +74,16 @@ zooming, panning, display filters, and two-point time/frequency measurements
 do not require loading the whole spectrogram into Python. Very large
 full-file views open as a fast sampled overview first; zoomed-in regions
 automatically switch back to max-hold decimation. Use the matplotlib
-toolbar or mouse wheel to navigate; the side panel selects frequency
-reduction, filters, and colormaps. The default `sample` reducer keeps the
-view closer to the static PNG by avoiding frequency max-hold saturation;
-`mean` smooths across frequency bins, and `peak` preserves narrow bursts at
-the cost of a hotter/noisier display. `[`/`]` and `{`/`}` tune the display
-percentile range, and `r` resets the view. `c`, `f`, and `g` also cycle
-colormaps, filters, and frequency reducers from the keyboard.
+toolbar (including box-zoom) or mouse wheel to navigate, or type a value
+into the "Jump to time (s)"/"Jump to freq (MHz)" boxes below the side panel
+to recenter the view there directly; the side panel (click an item to
+select it) chooses frequency reduction, filters, and colormaps, and its
+"Reset view" button (or `r`) returns to the full spectrogram. The default
+`sample` reducer keeps the view closer to the static PNG by avoiding
+frequency max-hold saturation; `mean` smooths across frequency bins, and
+`peak` preserves narrow bursts at the cost of a hotter/noisier display.
+`[`/`]` and `{`/`}` tune the display percentile range. `c`, `f`, and `g`
+also cycle colormaps, filters, and frequency reducers from the keyboard.
 
 For faster large-file overviews, build a small cache once:
 
