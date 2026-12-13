@@ -15,6 +15,7 @@
 #include "dsp_math.hpp"
 #include "cufft_interop.hpp"
 #include "sycl_util.hpp"
+#include "cuda_mem.hpp"
 #include <sycl/sycl.hpp>
 #include <cufft.h>
 #include <cuda_runtime.h>
@@ -47,7 +48,9 @@ struct Args {
   bool   plot = true;
   std::string viewer;     // path to view_spec.py; auto-located if empty
   std::string python = "python3";
-  long   chunk_mb = 256;  // target GPU memory per chunk; controls streaming granularity
+  // Target GPU memory per chunk, controlling streaming granularity.
+  // 0 => auto-size from free VRAM (see main()); --chunk-mb overrides.
+  long   chunk_mb = 0;
 };
 
 void usage(const char* prog) {
@@ -63,8 +66,9 @@ void usage(const char* prog) {
     "      --viewer PATH    path to view_spec.py (default: auto-detected next to this binary)\n"
     "      --python PATH    python interpreter to invoke (default: python3)\n"
     "      --chunk-mb MB    stream this many MB of GPU memory worth of frames at a time\n"
-    "                       (default 256; large files are processed in bounded chunks so\n"
-    "                       neither host RAM nor GPU VRAM has to hold the whole spectrogram)\n",
+    "                       (default: auto-sized from free VRAM; large files are processed\n"
+    "                       in bounded chunks so neither host RAM nor GPU VRAM has to hold\n"
+    "                       the whole spectrogram)\n",
     prog);
 }
 
@@ -158,8 +162,8 @@ bool validate_args(const Args& a) {
             a.datatype.c_str());
     return false;
   }
-  if (a.chunk_mb <= 0) {
-    fprintf(stderr, "--chunk-mb must be positive\n");
+  if (a.chunk_mb < 0) {
+    fprintf(stderr, "--chunk-mb must be positive (0 auto-sizes it from free VRAM)\n");
     return false;
   }
   return true;
@@ -217,6 +221,26 @@ int main(int argc, char** argv) {
 
   sycl::queue q = sycl_util::make_inorder_queue();
   if (!cufft_util::require_cuda_backend(q)) return 1;
+
+  // --chunk-mb 0 (the default) auto-sizes the chunk budget from currently-
+  // free VRAM instead of a fixed constant, so a GPU with more room (e.g. a
+  // desktop RTX 40-series card vs. this repo's original 8GB laptop 2070)
+  // automatically gets bigger, more efficient chunks without the user
+  // having to tune the flag by hand. Conservative by design: an eighth of
+  // free memory, clamped to a sane range, leaves headroom for the cuFFT
+  // plan's own internal workspace (not accounted for by resolve_chunk_frames)
+  // and anything else sharing the GPU.
+  if (a.chunk_mb == 0) {
+    size_t free_bytes = 0, total_bytes = 0;
+    cuda_mem::query(&free_bytes, &total_bytes);
+    if (free_bytes != 0) {
+      long auto_mb = (long)(free_bytes / 8 / (1024 * 1024));
+      a.chunk_mb = std::clamp(auto_mb, 128L, 2048L);
+      printf("auto-sized --chunk-mb to %ld (%.1f GB free VRAM)\n", a.chunk_mb, free_bytes / 1e9);
+    } else {
+      a.chunk_mb = 256; // query unavailable -- fall back to the old static default
+    }
+  }
 
   // --- Size the job from the file length alone (no full-file read yet) ---
   std::ifstream f(a.input, std::ios::binary | std::ios::ate);

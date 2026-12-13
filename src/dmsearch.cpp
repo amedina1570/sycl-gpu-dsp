@@ -11,6 +11,7 @@
 #include "sycl_dsp_math.hpp"
 #include "crab_example.hpp"
 #include "sycl_util.hpp"
+#include "cuda_mem.hpp"
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <vector>
@@ -48,19 +49,24 @@ int main(int argc, char** argv){
   // it's hardcoded to, but a large input (e.g. iq2spectrogram's output on a
   // real multi-GB recording) or a very fine/wide DM sweep would silently
   // blow past GPU memory. Fail with a clear message instead of a cryptic
-  // OOM/segfault. SYCL has no portable "free" memory query, so this checks
-  // against total device memory rather than currently-free memory.
+  // OOM/segfault. Prefer checking against currently-free CUDA memory
+  // (accurate even if the GPU is shared with another process); fall back
+  // to a 90%-of-total heuristic if that query isn't available.
   {
-    size_t total_bytes = q.get_device().get_info<sycl::info::device::global_mem_size>();
+    size_t free_bytes = 0, total_bytes = 0;
+    cuda_mem::query(&free_bytes, &total_bytes);
     size_t device_bytes_needed = 2 * nframes*(size_t)NFFT*sizeof(float)          // d_spec + d_lin
                                 + (size_t)nDM*NFFT*sizeof(int)                   // d_shift_all
                                 + (size_t)nDM*nframes*(sizeof(float)+sizeof(int)); // d_prof_all + d_cnt_all
-    if (device_bytes_needed > (size_t)(total_bytes * 0.9)) {
+    size_t budget = free_bytes != 0
+        ? free_bytes
+        : (size_t)(q.get_device().get_info<sycl::info::device::global_mem_size>() * 0.9);
+    if (device_bytes_needed > budget) {
       fprintf(stderr,
-        "dmsearch: this file/DM-grid needs ~%.1f GB of GPU memory (device has ~%.1f GB total) -- "
+        "dmsearch: this file/DM-grid needs ~%.1f GB of GPU memory (~%.1f GB available) -- "
         "this pedagogical pipeline batches every DM trial into one unbounded buffer; "
         "narrow the DM range/step or reduce the input size.\n",
-        device_bytes_needed / 1e9, total_bytes / 1e9);
+        device_bytes_needed / 1e9, budget / 1e9);
       return 1;
     }
   }

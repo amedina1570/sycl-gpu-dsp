@@ -14,6 +14,7 @@
 #include "crab_example.hpp"
 #include "cufft_interop.hpp"
 #include "sycl_util.hpp"
+#include "cuda_mem.hpp"
 #include <sycl/sycl.hpp>
 #include <cufft.h>
 #include <cuda_runtime.h>
@@ -56,7 +57,7 @@ int main(int argc, char** argv) {
   // clear message instead of a cryptic OOM/segfault.
   {
     size_t free_bytes = 0, total_bytes = 0;
-    cudaMemGetInfo(&free_bytes, &total_bytes);
+    cuda_mem::query(&free_bytes, &total_bytes);
     size_t device_bytes_needed = nsamp*2*sizeof(int16_t)                    // d_raw
                                 + nframes*(size_t)NFFT*sizeof(cufftComplex) // d_batch
                                 + nframes*(size_t)NFFT*sizeof(float);       // d_spec

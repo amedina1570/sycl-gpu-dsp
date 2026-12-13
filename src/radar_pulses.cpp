@@ -21,6 +21,7 @@
 #include "dsp_math.hpp"
 #include "radar_lib.hpp"
 #include "sycl_util.hpp"
+#include "cuda_mem.hpp"
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <cmath>
@@ -199,17 +200,22 @@ int main(int argc, char** argv) {
   if (nsamp < 2) { fprintf(stderr, "segment too short (need at least 2 samples)\n"); return 1; }
 
   // Device-memory guard: 3 buffers of nsamp-scale (raw, envelope, smoothed).
-  // Checked against total device memory rather than currently-free memory --
-  // SYCL has no portable "free" memory query (same as dedisp.cpp/dmsearch.cpp).
+  // Prefer checking against currently-free CUDA memory (accurate even if
+  // the GPU is shared with another process); fall back to a 90%-of-total
+  // heuristic if that query isn't available.
   {
-    size_t total_bytes = q.get_device().get_info<sycl::info::device::global_mem_size>();
+    size_t free_bytes = 0, total_bytes = 0;
+    cuda_mem::query(&free_bytes, &total_bytes);
     size_t raw_bytes = nsamp * 2 * (is_ci16 ? sizeof(int16_t) : sizeof(float));
     size_t device_bytes_needed = raw_bytes + 2 * nsamp * sizeof(float); // + d_env + d_smooth
-    if (device_bytes_needed > (size_t)(total_bytes * 0.9)) {
+    size_t budget = free_bytes != 0
+        ? free_bytes
+        : (size_t)(q.get_device().get_info<sycl::info::device::global_mem_size>() * 0.9);
+    if (device_bytes_needed > budget) {
       fprintf(stderr,
-        "radar_pulses: this segment needs ~%.2f GB of GPU memory (device has ~%.2f GB total) -- "
+        "radar_pulses: this segment needs ~%.2f GB of GPU memory (~%.2f GB available) -- "
         "reduce --duration/--nsamp.\n",
-        device_bytes_needed / 1e9, total_bytes / 1e9);
+        device_bytes_needed / 1e9, budget / 1e9);
       return 1;
     }
   }

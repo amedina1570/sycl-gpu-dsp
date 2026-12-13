@@ -51,10 +51,14 @@ HOST_OPT_FLAGS := -O3 -std=c++17 -I$(SRC)
 
 # Every program compiles through acpp's `generic` target (JIT, fastest and
 # most portable -- see doc/performance.md in the AdaptiveCpp repo). CUDA_PROGS
-# differ only in that they call cuFFT directly and so need cufft/cudart on
-# the include/link line; that's independent of the SYCL compilation target.
-GENERIC_PROGS := 01_usm 02_window 03_dft 04_fft dedisp dmsearch radar_pulses
-CUDA_PROGS    := stageB_cufft stageC_spectrogram iq2spectrogram
+# differ only in that they call cuFFT and/or the CUDA runtime directly (the
+# latter via cuda_mem.hpp's cudaMemGetInfo-based VRAM query) and so need
+# cufft/cudart on the include/link line -- not every program in the list
+# calls both, but linking the unused one costs nothing and a single list is
+# simpler than splitting it further. Independent of the SYCL compilation
+# target either way.
+GENERIC_PROGS := 01_usm 02_window 03_dft 04_fft
+CUDA_PROGS    := stageB_cufft stageC_spectrogram iq2spectrogram dedisp dmsearch radar_pulses
 HOST_PROGS    := stageA_load
 # Host-only but performance-sensitive (hundreds-of-millions-of-lines-scale
 # CSV parsing) -- gets -O3 rather than HOST_PROGS' fast-compiling -O1.

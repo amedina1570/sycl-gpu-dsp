@@ -10,6 +10,7 @@
 #include "sycl_dsp_math.hpp"
 #include "crab_example.hpp"
 #include "sycl_util.hpp"
+#include "cuda_mem.hpp"
 #include <sycl/sycl.hpp>
 #include <cstdint>
 #include <vector>
@@ -50,18 +51,23 @@ int main(int argc, char** argv) {
   // fine for the small Crab dataset it's hardcoded to, but a large input
   // (e.g. iq2spectrogram's output on a real multi-GB recording) would
   // silently blow past GPU memory. Fail with a clear message instead of a
-  // cryptic OOM/segfault. SYCL has no portable "free" memory query, so this
-  // checks against total device memory rather than currently-free memory.
+  // cryptic OOM/segfault. Prefer checking against currently-free CUDA
+  // memory (accurate even if the GPU is shared with another process);
+  // fall back to a 90%-of-total heuristic if that query isn't available.
   {
-    size_t total_bytes = q.get_device().get_info<sycl::info::device::global_mem_size>();
+    size_t free_bytes = 0, total_bytes = 0;
+    cuda_mem::query(&free_bytes, &total_bytes);
     size_t device_bytes_needed = 2 * nframes*(size_t)NFFT*sizeof(float)  // d_spec + d_dedis
                                 + nframes*sizeof(float)                  // d_prof
                                 + (size_t)NFFT*sizeof(int);               // d_shift
-    if (device_bytes_needed > (size_t)(total_bytes * 0.9)) {
+    size_t budget = free_bytes != 0
+        ? free_bytes
+        : (size_t)(q.get_device().get_info<sycl::info::device::global_mem_size>() * 0.9);
+    if (device_bytes_needed > budget) {
       fprintf(stderr,
-        "dedisp: this file needs ~%.1f GB of GPU memory (device has ~%.1f GB total) -- "
+        "dedisp: this file needs ~%.1f GB of GPU memory (~%.1f GB available) -- "
         "this pedagogical pipeline loads the whole spectrogram as one unbounded buffer.\n",
-        device_bytes_needed / 1e9, total_bytes / 1e9);
+        device_bytes_needed / 1e9, budget / 1e9);
       return 1;
     }
   }

@@ -51,14 +51,18 @@ Options: `--nfft`, `--hop`, `--fs`, `--fc`, `--datatype`, `-o/--out PREFIX`,
 
 `iq2spectrogram` streams the input in bounded chunks rather than loading the
 whole file and building one giant batched cuFFT call: it sizes chunks off
-`--chunk-mb` (default 256 MB of GPU memory per chunk; raise it for fewer,
-larger chunks and more throughput if your GPU has room, lower it if you're
-memory-constrained) and appends each chunk's rows straight to the output
-`.bin`, so host RAM and GPU VRAM usage stay flat regardless of file size — a
-multi-hundred-GB recording processes the same way a 10 MB one does, just
-slower. The viewer (`view/view_spec.py`) memory-maps the `.bin` and
-max-hold-decimates it down to the figure's pixel width instead of loading it
-whole, so plotting a huge spectrogram doesn't itself blow out RAM.
+`--chunk-mb` (default: auto-sized to an eighth of currently-free GPU memory,
+clamped to a 128–2048 MB range, so a GPU with more room — e.g. a desktop
+RTX 40-series card vs. a tighter 8GB laptop GPU — automatically gets bigger,
+more efficient chunks with no tuning; pass `--chunk-mb` explicitly to
+override, raising it for fewer, larger chunks and more throughput if your
+GPU has room, lowering it if you're memory-constrained) and appends each
+chunk's rows straight to the output `.bin`, so host RAM and GPU VRAM usage
+stay flat regardless of file size — a multi-hundred-GB recording processes
+the same way a 10 MB one does, just slower. The viewer (`view/view_spec.py`)
+memory-maps the `.bin` and max-hold-decimates it down to the figure's pixel
+width instead of loading it whole, so plotting a huge spectrogram doesn't
+itself blow out RAM.
 
 ### From a CSV capture
 
