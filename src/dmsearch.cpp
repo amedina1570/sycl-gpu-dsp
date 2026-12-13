@@ -28,7 +28,7 @@ int main(int argc, char** argv){
   const double DM_MIN=crab::DM_MIN, DM_MAX=crab::DM_MAX, DM_STEP=crab::DM_STEP;
   const int nDM=(int)((DM_MAX-DM_MIN)/DM_STEP)+1;
 
-  sycl::queue q{sycl::property::queue::in_order{}};
+  sycl::queue q = sycl_util::make_inorder_queue();
   printf("Device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
 
   std::ifstream f(inpath,std::ios::binary|std::ios::ate);

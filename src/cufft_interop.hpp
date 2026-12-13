@@ -2,17 +2,18 @@
  * @file cufft_interop.hpp
  * @brief Shared plumbing for driving cuFFT from SYCL (AdaptiveCpp) code.
  *
- * The in-order queue with async-exception logging, the CUDA-backend check,
- * and the interop submission that runs a batched in-place C2C FFT on the
- * queue's native CUDA stream. Extracted from stageB_cufft.cpp,
- * stageC_spectrogram.cpp, and iq2spectrogram.cpp, which previously each
- * carried a copy.
+ * The CUDA-backend check and the interop submission that runs a batched
+ * in-place C2C FFT on the queue's native CUDA stream, plus the cuFFT error
+ * macro. Extracted from stageB_cufft.cpp, stageC_spectrogram.cpp, and
+ * iq2spectrogram.cpp, which previously each carried a copy. The in-order
+ * queue constructor these programs also share isn't cuFFT-specific; see
+ * sycl_util::make_inorder_queue().
  */
 #pragma once
+#include "sycl_util.hpp"
 #include <sycl/sycl.hpp>
 #include <cufft.h>
 #include <cstdio>
-#include <exception>
 
 /// Run a cuFFT call, printing a message and returning 1 (intended for use
 /// directly in `main()`) if it didn't succeed.
@@ -25,23 +26,6 @@
 /// cuFFT-calling program (stageB_cufft.cpp, stageC_spectrogram.cpp,
 /// iq2spectrogram.cpp).
 namespace cufft_util {
-
-/// Construct the in-order queue every cuFFT-interop program uses: it logs
-/// (rather than silently drops) asynchronous SYCL exceptions.
-/// @return A new in-order queue with an async exception handler installed.
-inline sycl::queue make_inorder_queue() {
-  return sycl::queue{
-      [](sycl::exception_list exceptions) {
-        for (const std::exception_ptr& e : exceptions) {
-          try {
-            std::rethrow_exception(e);
-          } catch (const sycl::exception& ex) {
-            std::fprintf(stderr, "asynchronous SYCL exception: %s\n", ex.what());
-          }
-        }
-      },
-      sycl::property::queue::in_order{}};
-}
 
 /// Print the device name and verify the queue is CUDA-backed (cuFFT
 /// interop only works there).

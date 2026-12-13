@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
   const double DM = crab::DM;                 // pc/cm^3 (Crab); tune this
   const double t_frame = HOP / FS;
 
-  sycl::queue q{sycl::property::queue::in_order{}};
+  sycl::queue q = sycl_util::make_inorder_queue();
   printf("Device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
 
   // Load spectrogram

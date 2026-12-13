@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
 
   constexpr int NFFT = crab::NFFT, HOP = crab::HOP;
 
-  sycl::queue q = cufft_util::make_inorder_queue();
+  sycl::queue q = sycl_util::make_inorder_queue();
   if (!cufft_util::require_cuda_backend(q)) return 1;
 
   // --- Load ci16_le ---

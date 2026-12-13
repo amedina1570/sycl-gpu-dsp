@@ -20,6 +20,7 @@
 #include "cli_util.hpp"
 #include "dsp_math.hpp"
 #include "radar_lib.hpp"
+#include "sycl_util.hpp"
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <cmath>
@@ -180,19 +181,7 @@ int main(int argc, char** argv) {
   resolve_metadata(a, inpath);
   if (!validate_args(a)) return 1;
 
-  // Async exceptions (e.g. a failed copy/kernel) are logged instead of being
-  // silently dropped -- q.wait() alone does not rethrow them.
-  sycl::queue q{
-      [](sycl::exception_list exceptions) {
-        for (const std::exception_ptr& e : exceptions) {
-          try {
-            std::rethrow_exception(e);
-          } catch (const sycl::exception& ex) {
-            std::fprintf(stderr, "asynchronous SYCL exception: %s\n", ex.what());
-          }
-        }
-      },
-      sycl::property::queue::in_order{}};
+  sycl::queue q = sycl_util::make_inorder_queue();
   printf("Device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
 
   const size_t bytes_per_sample = cli::bytes_per_complex_sample(a.datatype);
