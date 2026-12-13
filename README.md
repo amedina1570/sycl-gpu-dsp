@@ -1,13 +1,29 @@
 # sycl-gpu-dsp
 
-GPU-accelerated I/Q signal processing in SYCL (AdaptiveCpp), targeting NVIDIA
-GPUs via the CUDA backend. At its core is a general-purpose pipeline that
-turns any SigMF IQ recording (`ci16_le`/`cf32_le`, from a few MB to
-multi-hundred-GB captures — see "Large files" below) into a windowed,
-batched-FFT spectrogram, built up from SYCL fundamentals (USM, kernels,
-local memory) through a hand-written FFT and cuFFT interop. A worked
-radio-astronomy example — interstellar dedispersion of a Crab pulsar giant
-pulse — demonstrates the pipeline end-to-end on a real capture.
+A GPU-accelerated backend for exploring real-world RF signals captured
+over the air. You point it at an IQ recording — most directly a capture
+from a **Signal Hound SM200B** real-time spectrum analyzer, or any other
+SigMF-producing instrument — and it runs the DSP (windowed/batched FFTs,
+spectrograms, PSD estimation, pulse-train detection, ...) on an NVIDIA GPU
+via SYCL (AdaptiveCpp) and cuFFT, streamed in bounded chunks so file size
+isn't limited by host/GPU memory (a few MB up to multi-hundred-GB
+captures — see "Large files" below). Python front-ends (`view/*.py`) turn
+the GPU-computed results into static plots or an interactive viewer; the
+GPU side is invoked as a worker process and talks to them only through
+files (SigMF in; `.bin`/`.json`/`.png` out), so it isn't tied to any one
+front-end.
+
+**RF hardware**: primarily built around IQ files captured by a **Signal
+Hound SM200B** (see "Capturing IQ data" below for how to get a recording
+into this pipeline). An Ettus/USRP **B205/B206 mini** is a planned
+*optional* live-capture source for later — nothing here talks to one yet;
+today everything is file-based.
+
+A worked example from an earlier phase of this project — interstellar
+dedispersion of a Crab pulsar giant pulse, built on the same general
+pipeline — is kept as a **side project** further down; it's not the main
+focus going forward, but it's a real demonstration that the core pipeline
+is genuinely signal-agnostic.
 
 **New to the project?** [docs/TUTORIAL.md](docs/TUTORIAL.md) walks through
 the SYCL/GPU concepts and the DSP theory behind every tool here, in the
@@ -16,15 +32,71 @@ understand *why*, not just *how to run it*.
 
 ## Highlights
 
-- USM memory management, in-order queues, cooperative work-items, local memory
-- A hand-written radix-2 Cooley-Tukey FFT, validated against a naive DFT
 - A general **IQ file -> spectrogram** pipeline using **cuFFT via SYCL
   interop** (`AdaptiveCpp_enqueue_custom_operation` + `cufftSetStream`),
-  streamed in bounded chunks so file size isn't limited by host/GPU memory
-- A worked example built on top: incoherent dedispersion and a blind
-  **dispersion-measure (DM) search**, applied to a pulsar recording
-- GPU-accelerated **RADAR pulse-train detection** (width/PRI/PRF/duty
-  cycle) for pulsed captures
+  streamed in bounded chunks so file size isn't limited by host/GPU memory,
+  with the chunk budget auto-sized from free VRAM
+- **RF signal characterization**: Welch PSD, noise floor, and
+  occupied-bandwidth estimation for continuous signals
+- GPU-accelerated **RADAR/pulsed-signal pulse-train detection**
+  (width/PRI/PRF/duty cycle)
+- An interactive, no-server spectrogram viewer (pan/zoom/measure/filter,
+  bounded to the visible viewport regardless of file size)
+- USM memory management, in-order queues, cooperative work-items, local
+  memory, and a hand-written radix-2 Cooley-Tukey FFT (validated against a
+  naive DFT) — the SYCL fundamentals the pipeline above is built from
+- Side project: incoherent dedispersion and a blind **dispersion-measure
+  (DM) search**, applied to a pulsar recording (see "Side project" below)
+
+## Capturing IQ data
+
+Everything here consumes [SigMF](https://sigmf.org/) (`ci16_le`/`cf32_le`
+`.sigmf-data`/`.sigmf-meta` pairs) — the instrument you captured with
+doesn't matter as long as you can get it into that form.
+
+### From a Signal Hound SM200B
+
+- **Spike 4.0.12 or newer**: the I/Q recorder can export directly to SigMF
+  — use that, and point `iq2spectrogram`/the other tools straight at the
+  resulting `.sigmf-data`/`.sigmf-meta` pair.
+- **Older Spike recordings** (an `.xml` metadata + `.iq` binary pair,
+  interleaved 16-bit I/Q with a scale factor in the XML): convert with
+  SigMF's own
+  [`signalhound_to_sigmf` converter](https://sigmf.readthedocs.io/en/stable/converters.html)
+  first. This repo doesn't carry its own Signal Hound parser — the
+  official converter already does this correctly, and going through SigMF
+  keeps every tool here working unchanged regardless of which Signal Hound
+  software version produced the capture.
+
+### From a USRP B205/B206 mini (optional, planned)
+
+Not yet integrated here — today this is a file-in pipeline. The intent is
+a live-capture path later (e.g. via UHD/GNU Radio to a SigMF-wrapped raw
+capture), but a B205/B206 mini isn't required for anything in this repo
+right now; a file from any SigMF-capable source works the same way.
+
+### From a CSV capture
+
+Some test equipment exports I/Q as CSV instead of SigMF: a header row
+followed by one `<I>,<Q>` integer pair per line (this is the format the
+[NIST TN 2159](https://doi.org/10.6028/NIST.TN.2159) AWS-3 LTE waveform
+dataset ships in). `csv2sigmf` converts one into a `.sigmf-data`/
+`.sigmf-meta` pair that every other tool here then reads unchanged. It
+streams the file in large blocks with a hand-rolled parser (not
+`std::getline`/`std::stringstream`) so it stays fast at hundreds of
+millions of lines — tens of seconds for a multi-GB file rather than tens of
+minutes.
+
+    make csv2sigmf
+    ./build/csv2sigmf path/to/IQ.csv --fs 61.44e6 -o recording
+    # -> writes recording.sigmf-data and recording.sigmf-meta
+
+    ./build/iq2spectrogram recording.sigmf-data   # auto-reads the .sigmf-meta
+
+`--fs` is required (the CSV has no embedded sample rate); `--fc` defaults
+to 0 (pass `--fc HZ` if you know the exact center frequency). `--datatype`
+defaults to `ci16_le` (values must fit a signed 16-bit range — pass
+`--datatype cf32_le` if not).
 
 ## Quick start: IQ file -> spectrogram image
 
@@ -94,29 +166,6 @@ The cache is saved next to the sidecar as
 Use `--overview-reduce peak` when you specifically want a peak-preserving
 cache for burst hunting.
 
-### From a CSV capture
-
-Some test equipment exports I/Q as CSV instead of SigMF: a header row
-followed by one `<I>,<Q>` integer pair per line (this is the format the
-[NIST TN 2159](https://doi.org/10.6028/NIST.TN.2159) AWS-3 LTE waveform
-dataset ships in). `csv2sigmf` converts one into a `.sigmf-data`/
-`.sigmf-meta` pair that every other tool here then reads unchanged. It
-streams the file in large blocks with a hand-rolled parser (not
-`std::getline`/`std::stringstream`) so it stays fast at hundreds of
-millions of lines — tens of seconds for a multi-GB file rather than tens of
-minutes.
-
-    make csv2sigmf
-    ./build/csv2sigmf path/to/IQ.csv --fs 61.44e6 -o recording
-    # -> writes recording.sigmf-data and recording.sigmf-meta
-
-    ./build/iq2spectrogram recording.sigmf-data   # auto-reads the .sigmf-meta
-
-`--fs` is required (the CSV has no embedded sample rate); `--fc` defaults
-to 0 (pass `--fc HZ` if you know the exact center frequency). `--datatype`
-defaults to `ci16_le` (values must fit a signed 16-bit range — pass
-`--datatype cf32_le` if not).
-
 ### Quick-look: FFT + time domain + I/Q
 
 For sanity-checking a capture without running the full spectrogram
@@ -184,27 +233,6 @@ surface, same `.sigmf-meta` auto-detection:
     # -> plots from the precomputed result instead of recomputing in NumPy
     #    (re-reads only a small I/Q slice from the original file)
 
-## Worked example: Crab pulsar giant pulse
-
-`iq2spectrogram` itself is data-agnostic — point it at any SigMF IQ capture
-(a Wi-Fi packet, a cellular downlink, whatever) and it produces a
-spectrogram. This example instead runs the full radio-astronomy chain on
-top of that pipeline: a 0.2 s, 20 Msps recording of a Crab pulsar giant
-pulse from the Dwingeloo Radio Telescope (SigMF, `ci16_le`, centered at 410
-MHz).
-
-1. Loads the raw complex int16 IQ
-2. Frames it (8192-pt FFT, 75% overlap), applies a Hann window, and runs a
-   batched cuFFT to build a spectrogram
-3. Recovers the dispersion sweep of the giant pulse across the band
-4. Dedisperses to collapse the sweep into a single pulse
-5. Runs a DM search, independently recovering **DM ~= 56.75 pc/cm^3**
-   (literature value for the Crab: 56.7)
-
-Data: Crab giant pulse, Stichting CAMRAS / M. Fine & T. J. Dijkema,
-Zenodo DOI [10.5281/zenodo.13143544](https://doi.org/10.5281/zenodo.13143544),
-CC BY-SA 4.0. Not included in this repo — download separately.
-
 <a name="building"></a>
 ## Building
 
@@ -221,7 +249,9 @@ The Makefile auto-detects two machine-specific things and lets you override
 either of them (they must be consistent with each other — in particular
 `CUDA_PATH` has to be the CUDA release your AdaptiveCpp was built against).
 Everything compiles through acpp's `generic` (JIT) target, so there's no GPU
-arch to pin ahead of time:
+arch to pin ahead of time — the same binary JIT-compiles for whatever GPU
+is actually present at runtime, so it works unmodified on e.g. a laptop
+RTX 2070 and a desktop RTX 40-series card:
 
 | Variable | Detected from | Override example |
 |----------|---------------|------------------|
@@ -251,7 +281,8 @@ adds `$ACPP_HOME/bin`; override `ACPP_HOME` for a non-default install).
 
 ## Programs
 
-**General-purpose IQ -> spectrogram pipeline** (works on any SigMF capture):
+**General-purpose IQ -> spectrogram pipeline** (works on any SigMF capture,
+regardless of which instrument produced it):
 
 | File | Description |
 |------|-------------|
@@ -261,8 +292,16 @@ adds `$ACPP_HOME/bin`; override `ACPP_HOME` for a non-default install).
 | `src/stageC_spectrogram.cpp` | Fixed-size demo pipeline: IQ -> windowed batched cuFFT -> spectrogram |
 | `src/iq2spectrogram.cpp` | **Combined CLI**: any IQ file in -> spectrogram PNG out, streamed in bounded chunks (stages A+C+viewer) |
 | `view/view_spec.py`     | Matplotlib spectrogram viewer, memory-maps + downsamples large `.bin` output |
+| `view/view_spec_interactive.py` | No-server interactive spectrogram explorer: pan/zoom/measure/filter/jump-to-time-or-freq, bounded to the visible viewport |
+
+**RF signal characterization** (works on any SigMF capture):
+
+| File | Description |
+|------|-------------|
 | `view/view_iq_snapshot.py` | Quick-look plot (FFT spectrum, time-domain I/Q, I/Q scatter) for a short segment of any SigMF IQ file |
 | `view/view_welch.py`    | Welch PSD estimate + noise floor/occupied-bandwidth summary for a segment of any SigMF IQ file |
+| `src/radar_pulses.cpp`  | GPU-accelerated envelope + boxcar smoothing (SYCL), threshold/edge-detection/stats (host); width/PRI/PRF/duty cycle |
+| `view/view_radar_pulses.py` | Matplotlib viewer -- either all-NumPy standalone on a raw IQ file, or plots `radar_pulses`' precomputed `.json`/`.bin` output |
 
 **SYCL fundamentals** (the building blocks the pipeline above is written from):
 
@@ -273,7 +312,8 @@ adds `$ACPP_HOME/bin`; override `ACPP_HOME` for a non-default install).
 | `src/03_dft.cpp`        | Naive O(N^2) DFT — correctness baseline |
 | `src/04_fft.cpp`        | Single-workgroup radix-2 FFT (local memory + barriers) |
 
-**Worked example: pulsar dedispersion**, built on top of the general pipeline's spectrogram output:
+**Side project: pulsar dedispersion** (not the main focus — see below),
+built on top of the general pipeline's spectrogram output:
 
 | File | Description |
 |------|-------------|
@@ -281,19 +321,37 @@ adds `$ACPP_HOME/bin`; override `ACPP_HOME` for a non-default install).
 | `src/dmsearch.cpp`      | Blind DM search maximizing pulse SNR |
 | `view/view_dedisp.py`, `view/view_dmsearch.py` | Matplotlib viewers for the dedispersion/DM-search outputs |
 
-**Worked example: RADAR pulse-train detection**:
+## Side project: Crab pulsar giant pulse (radio astronomy)
 
-| File | Description |
-|------|-------------|
-| `src/radar_pulses.cpp`  | GPU-accelerated envelope + boxcar smoothing (SYCL), threshold/edge-detection/stats (host); width/PRI/PRF/duty cycle |
-| `view/view_radar_pulses.py` | Matplotlib viewer -- either all-NumPy standalone on a raw IQ file, or plots `radar_pulses`' precomputed `.json`/`.bin` output |
+`iq2spectrogram` itself is data-agnostic — point it at any SigMF IQ capture
+(a Wi-Fi packet, a cellular downlink, an SM200B capture, whatever) and it
+produces a spectrogram. This side project instead runs a full
+radio-astronomy chain on top of that same pipeline, from an earlier phase
+of this project: a 0.2 s, 20 Msps recording of a Crab pulsar giant pulse
+from the Dwingeloo Radio Telescope (SigMF, `ci16_le`, centered at 410 MHz).
+It's kept here as a demonstration that the core pipeline is genuinely
+general-purpose, not because radio astronomy is this repo's main focus —
+that's RF signal exploration (see above).
+
+1. Loads the raw complex int16 IQ
+2. Frames it (8192-pt FFT, 75% overlap), applies a Hann window, and runs a
+   batched cuFFT to build a spectrogram
+3. Recovers the dispersion sweep of the giant pulse across the band
+4. Dedisperses to collapse the sweep into a single pulse
+5. Runs a DM search, independently recovering **DM ~= 56.75 pc/cm^3**
+   (literature value for the Crab: 56.7)
+
+Data: Crab giant pulse, Stichting CAMRAS / M. Fine & T. J. Dijkema,
+Zenodo DOI [10.5281/zenodo.13143544](https://doi.org/10.5281/zenodo.13143544),
+CC BY-SA 4.0. Not included in this repo — download separately.
 
 ## Compiling
 
 Build any single program by name — every program compiles through the same
 `generic` SYCL target; the Makefile just also links `cufft`/`cudart` for the
-three that call cuFFT directly (`stageB_cufft`, `stageC_spectrogram`,
-`iq2spectrogram`):
+programs that call cuFFT and/or the CUDA runtime directly (`stageB_cufft`,
+`stageC_spectrogram`, `iq2spectrogram`, `dedisp`, `dmsearch`,
+`radar_pulses`):
 
     make build/01_usm
     make build/stageC_spectrogram
