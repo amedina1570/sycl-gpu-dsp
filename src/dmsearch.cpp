@@ -12,6 +12,7 @@
 #include "crab_example.hpp"
 #include "sycl_util.hpp"
 #include <sycl/sycl.hpp>
+#include <algorithm>
 #include <vector>
 #include <cstdio>
 #include <fstream>
@@ -42,22 +43,23 @@ int main(int argc, char** argv){
   f.read(reinterpret_cast<char*>(spec.data()), nframes*NFFT*sizeof(float));
   if(!f){fprintf(stderr,"short read from %s\n",inpath);return 1;}
 
-  // This pipeline allocates device buffers sized to the whole spectrogram --
-  // fine for the small Crab dataset it's hardcoded to, but a large input
-  // (e.g. iq2spectrogram's output on a real multi-GB recording) would
-  // silently blow past GPU memory. Fail with a clear message instead of a
-  // cryptic OOM/segfault. SYCL has no portable "free" memory query, so this
-  // checks against total device memory rather than currently-free memory.
+  // This pipeline allocates device buffers sized to the whole spectrogram
+  // and the whole DM-trial grid at once -- fine for the small Crab dataset
+  // it's hardcoded to, but a large input (e.g. iq2spectrogram's output on a
+  // real multi-GB recording) or a very fine/wide DM sweep would silently
+  // blow past GPU memory. Fail with a clear message instead of a cryptic
+  // OOM/segfault. SYCL has no portable "free" memory query, so this checks
+  // against total device memory rather than currently-free memory.
   {
     size_t total_bytes = q.get_device().get_info<sycl::info::device::global_mem_size>();
-    size_t device_bytes_needed = 2 * nframes*(size_t)NFFT*sizeof(float)  // d_spec + d_lin
-                                + nframes*sizeof(float)                  // d_prof
-                                + nframes*sizeof(int)                    // d_cnt
-                                + (size_t)NFFT*sizeof(int);               // d_shift
+    size_t device_bytes_needed = 2 * nframes*(size_t)NFFT*sizeof(float)          // d_spec + d_lin
+                                + (size_t)nDM*NFFT*sizeof(int)                   // d_shift_all
+                                + (size_t)nDM*nframes*(sizeof(float)+sizeof(int)); // d_prof_all + d_cnt_all
     if (device_bytes_needed > (size_t)(total_bytes * 0.9)) {
       fprintf(stderr,
-        "dmsearch: this file needs ~%.1f GB of GPU memory (device has ~%.1f GB total) -- "
-        "this pedagogical pipeline loads the whole spectrogram as one unbounded buffer.\n",
+        "dmsearch: this file/DM-grid needs ~%.1f GB of GPU memory (device has ~%.1f GB total) -- "
+        "this pedagogical pipeline batches every DM trial into one unbounded buffer; "
+        "narrow the DM range/step or reduce the input size.\n",
         device_bytes_needed / 1e9, total_bytes / 1e9);
       return 1;
     }
@@ -66,13 +68,68 @@ int main(int argc, char** argv){
   // Pre-convert spectrogram dB -> linear power once, on device.
   float* d_spec = sycl_util::malloc_device_checked<float>(nframes*NFFT, q, "d_spec");
   float* d_lin  = sycl_util::malloc_device_checked<float>(nframes*NFFT, q, "d_lin");
-  float* d_prof = sycl_util::malloc_device_checked<float>(nframes, q, "d_prof");
-  int*   d_cnt  = sycl_util::malloc_device_checked<int>(nframes, q, "d_cnt");
-  int*   d_shift= sycl_util::malloc_device_checked<int>(NFFT, q, "d_shift");
   q.memcpy(d_spec, spec.data(), nframes*NFFT*sizeof(float));
   q.parallel_for(sycl::range<1>{nframes*NFFT}, [=](sycl::id<1> i){
     d_lin[i[0]] = dsp::power_from_db(d_spec[i[0]]);
   }).wait();
+
+  // Precompute every trial's per-channel frame shift on the host (cheap:
+  // nDM*NFFT plain arithmetic) and upload once, instead of nDM separate
+  // small host->device copies.
+  std::vector<int> shift_all((size_t)nDM * NFFT);
+  for (int t = 0; t < nDM; ++t) {
+    double DM = DM_MIN + t*DM_STEP;
+    std::vector<int> shift = dsp::compute_dm_shifts(DM, FC, FS, NFFT, t_frame);
+    std::copy(shift.begin(), shift.end(), shift_all.begin() + (size_t)t*NFFT);
+  }
+  int*   d_shift_all = sycl_util::malloc_device_checked<int>(shift_all.size(), q, "d_shift_all");
+  float* d_prof_all  = sycl_util::malloc_device_checked<float>((size_t)nDM*nframes, q, "d_prof_all");
+  int*   d_cnt_all   = sycl_util::malloc_device_checked<int>((size_t)nDM*nframes, q, "d_cnt_all");
+  q.memcpy(d_shift_all, shift_all.data(), shift_all.size()*sizeof(int));
+
+  // One batched kernel computes every (trial, frame) profile value: a
+  // work-group per (trial, frame) pair, each reducing across NFFT channels
+  // in parallel (tree reduction in local memory) instead of one thread
+  // summing all 8192 channels serially. This replaces the original nDM
+  // separate kernel launches -- each with its own host round trip -- with
+  // a single launch and a single wait below.
+  constexpr size_t REDUCE_GROUP = 256;
+  const size_t ngroups = (size_t)nDM * nframes;
+  q.submit([&](sycl::handler& h){
+    sycl::local_accessor<float, 1> lsum(sycl::range<1>{REDUCE_GROUP}, h);
+    sycl::local_accessor<int, 1>   lcnt(sycl::range<1>{REDUCE_GROUP}, h);
+    h.parallel_for(
+      sycl::nd_range<1>{sycl::range<1>{ngroups*REDUCE_GROUP}, sycl::range<1>{REDUCE_GROUP}},
+      [=](sycl::nd_item<1> it){
+        size_t group = it.get_group(0);
+        size_t trial = group / nframes;
+        size_t fr    = group % nframes;
+        size_t tid   = it.get_local_id(0);
+        const int* shift = d_shift_all + trial*(size_t)NFFT;
+
+        // Sum linear power over valid channels + count valid channels,
+        // striding across the work-group so every thread covers NFFT/
+        // REDUCE_GROUP channels.
+        float acc = 0.0f; int c = 0;
+        for (size_t k = tid; k < (size_t)NFFT; k += REDUCE_GROUP) {
+          long src = (long)fr + shift[k];
+          if (src >= 0 && src < (long)nframes) { acc += d_lin[src*NFFT + k]; c++; }
+        }
+        lsum[tid] = acc; lcnt[tid] = c;
+        it.barrier(sycl::access::fence_space::local_space);
+        for (size_t stride = REDUCE_GROUP/2; stride > 0; stride >>= 1) {
+          if (tid < stride) { lsum[tid] += lsum[tid+stride]; lcnt[tid] += lcnt[tid+stride]; }
+          it.barrier(sycl::access::fence_space::local_space);
+        }
+        if (tid == 0) { d_prof_all[group] = lsum[0]; d_cnt_all[group] = lcnt[0]; }
+      });
+  });
+
+  std::vector<float> prof_all((size_t)nDM*nframes);
+  std::vector<int>   cnt_all((size_t)nDM*nframes);
+  q.memcpy(prof_all.data(), d_prof_all, prof_all.size()*sizeof(float));
+  q.memcpy(cnt_all.data(),  d_cnt_all,  cnt_all.size()*sizeof(int));
+  q.wait();
 
   std::vector<float> curve(nDM*2);
   double best_snr=-1; double best_dm=0; std::vector<float> best(nframes);
@@ -82,30 +139,13 @@ int main(int argc, char** argv){
     // Record the trial DM up front so skipped trials (too few fully-covered
     // frames) still map to their DM in the output curve instead of (0, 0).
     curve[2*t]=(float)DM; curve[2*t+1]=0.0f;
-    std::vector<int> shift = dsp::compute_dm_shifts(DM, FC, FS, NFFT, t_frame);
-    // In-order queue: these run in submission order with no manual deps, so
-    // the only wait needed is the one before the host reads the results below.
-    q.memcpy(d_shift, shift.data(), NFFT*sizeof(int));
-    q.memset(d_prof,0,nframes*sizeof(float));
-    q.memset(d_cnt,0,nframes*sizeof(int));
 
-    // Sum linear power over valid channels + count valid channels per frame.
-    q.parallel_for(sycl::range<1>{nframes}, [=](sycl::id<1> id){
-      size_t fr=id[0]; float acc=0; int c=0;
-      for(int k=0;k<NFFT;k++){
-        long src=(long)fr + d_shift[k];
-        if(src>=0 && src<(long)nframes){ acc+=d_lin[src*NFFT+k]; c++; }
-      }
-      d_prof[fr]=acc; d_cnt[fr]=c;
-    });
-
-    std::vector<float> prof(nframes); std::vector<int> cnt(nframes);
-    q.memcpy(prof.data(),d_prof,nframes*sizeof(float));
-    q.memcpy(cnt.data(),d_cnt,nframes*sizeof(int));
-    q.wait();
+    const float* prof_raw = prof_all.data() + (size_t)t*nframes;
+    const int*   cnt      = cnt_all.data()  + (size_t)t*nframes;
 
     // Normalize per-frame by valid channel count (mean power per channel).
-    for(size_t i=0;i<nframes;i++) prof[i] = cnt[i]>0 ? prof[i]/cnt[i] : 0.0f;
+    std::vector<float> prof(nframes);
+    for(size_t i=0;i<nframes;i++) prof[i] = cnt[i]>0 ? prof_raw[i]/cnt[i] : 0.0f;
 
     // SNR = (peak - median) / std, using only frames with full channel coverage.
     std::vector<float> full;
@@ -142,7 +182,7 @@ int main(int argc, char** argv){
   printf("BEST DM = %.2f pc/cm^3  (SNR = %.1f)\n", best_dm, best_snr);
   printf("wrote %s and %s\n", outcurve, outprof);
 
-  sycl::free(d_spec,q);sycl::free(d_lin,q);sycl::free(d_prof,q);
-  sycl::free(d_cnt,q);sycl::free(d_shift,q);
+  sycl::free(d_spec,q);sycl::free(d_lin,q);sycl::free(d_shift_all,q);
+  sycl::free(d_prof_all,q);sycl::free(d_cnt_all,q);
   return 0;
 }
