@@ -60,13 +60,24 @@ doesn't matter as long as you can get it into that form.
   — use that, and point `iq2spectrogram`/the other tools straight at the
   resulting `.sigmf-data`/`.sigmf-meta` pair.
 - **Older Spike recordings** (an `.xml` metadata + `.iq` binary pair,
-  interleaved 16-bit I/Q with a scale factor in the XML): convert with
-  SigMF's own
-  [`signalhound_to_sigmf` converter](https://sigmf.readthedocs.io/en/stable/converters.html)
-  first. This repo doesn't carry its own Signal Hound parser — the
-  official converter already does this correctly, and going through SigMF
-  keeps every tool here working unchanged regardless of which Signal Hound
-  software version produced the capture.
+  interleaved 16-bit I/Q with a scale factor in the XML): `pip install
+  sigmf`, then run `./sm200b_to_sigmf.sh recording.xml recording`, a thin
+  wrapper around the official
+  [`sigmf_convert` CLI](https://sigmf.readthedocs.io/en/stable/converters.html)
+  that produces `recording.sigmf-data`/`recording.sigmf-meta`. This repo
+  doesn't carry its own Signal Hound parser — the official converter already
+  does this correctly, and going through SigMF keeps every tool here
+  working unchanged regardless of which Signal Hound software version
+  produced the capture.
+- Either path also writes Signal-Hound-specific fields (reference level,
+  scale factor, IF bandwidth) into a `spike:` metadata extension namespace.
+  Nothing here reads that namespace yet — every tool treats `ci16_le`
+  samples as raw ADC codes, which is enough for exploring relative
+  spectral shape/timing but not for calibrated absolute power. `tests/
+  test_sm200b_sigmf.sh` checks that a Spike-shaped `.sigmf-meta` (`spike:`
+  fields and all) ingests cleanly and that the fields this repo does care
+  about (`core:sample_rate`/`core:frequency`/`core:datatype`) are read
+  correctly despite them.
 
 ### From a USRP B205/B206 mini (optional, planned)
 
@@ -428,6 +439,15 @@ out-of-range value are both rejected with a clear error instead of silently
 producing corrupt output.
 
     ./tests/test_csv2sigmf.sh     # needs acpp + GPU, numpy; ~10 s
+
+`tests/test_sm200b_sigmf.sh` is the equivalent smoke test for Signal Hound
+ingestion: since no real SM200B capture is on hand to test against, it
+builds a synthetic `.sigmf-meta` shaped like what Spike's native SigMF
+export / `sigmf_convert` actually writes (a `spike:` extension namespace
+alongside the `core:` fields) and checks that `iq2spectrogram` reads the
+`core:` fields correctly and ignores the rest.
+
+    ./tests/test_sm200b_sigmf.sh  # needs acpp + GPU, numpy; ~10 s
 
 ## License
 
