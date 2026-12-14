@@ -15,7 +15,11 @@ from pathlib import Path
 import numpy as np
 from scipy.signal import welch
 import matplotlib
-matplotlib.use('Agg')
+if __name__ == '__main__':
+    # Only force a headless backend for standalone CLI use. Imported as a
+    # module (e.g. by sycl_dsp_gui.py), the backend the importer already
+    # selected is left alone.
+    matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 from view_iq_snapshot import load_sigmf_meta, load_iq_segment
@@ -63,6 +67,70 @@ def occupied_bandwidth(freqs, psd_db, down_db, smooth_hz=0.0):
     return freqs[hi] - freqs[lo], freqs[lo], freqs[hi]
 
 
+def compute_welch(iq, fs, fc, nperseg, overlap, window, obw_down_db, obw_smooth_khz):
+    """Run scipy.signal.welch plus the occupied-bandwidth estimate. Returns a
+    dict consumed by both draw_welch() and the CLI's summary printout."""
+    nsamp = iq.size
+    nperseg = min(nperseg, nsamp)
+    noverlap = int(nperseg * overlap)
+    freqs, psd = welch(iq, fs=fs, window=window, nperseg=nperseg,
+                        noverlap=noverlap, return_onesided=False, scaling='density')
+    freqs = np.fft.fftshift(freqs)
+    psd = np.fft.fftshift(psd)
+    psd_db = 10 * np.log10(psd + 1e-20)
+
+    noise_floor_db = float(np.percentile(psd_db, 20))
+    raw_peak_db = float(psd_db.max())
+    raw_peak_freq_hz = float(freqs[np.argmax(psd_db)] + fc)
+    obw_hz, lo_hz, hi_hz = occupied_bandwidth(freqs, psd_db, obw_down_db, obw_smooth_khz * 1e3)
+    obw_center_hz = (lo_hz + hi_hz) / 2 + fc
+    n_segments = 1 + (nsamp - nperseg) // (nperseg - noverlap) if nsamp > nperseg else 1
+
+    return {
+        'nsamp': nsamp, 'nperseg': nperseg, 'noverlap': noverlap, 'n_segments': n_segments,
+        'freqs': freqs, 'psd_db': psd_db,
+        'noise_floor_db': noise_floor_db,
+        'raw_peak_db': raw_peak_db, 'raw_peak_freq_hz': raw_peak_freq_hz,
+        'obw_hz': float(obw_hz), 'obw_center_hz': obw_center_hz,
+        'obw_low_hz': lo_hz + fc, 'obw_high_hz': hi_hz + fc,
+    }
+
+
+def summary_lines(r, fs, fc, window, obw_down_db, obw_smooth_khz):
+    lines = [
+        f"segment: {r['nsamp']} samples ({r['nsamp']/fs*1e3:.3f} ms) at fs={fs/1e6:.3f} Msps, fc={fc/1e6:.3f} MHz",
+        f"Welch: nperseg={r['nperseg']} ({r['nperseg']/fs*1e6:.1f} us/segment, {fs/r['nperseg']/1e3:.2f} kHz resolution), "
+        f"~{r['n_segments']} averaged segments",
+        f"noise floor (20th pct): {r['noise_floor_db']:.2f} dB/Hz",
+        f"raw peak (unsmoothed, single bin): {r['raw_peak_db']:.2f} dB/Hz at {r['raw_peak_freq_hz']/1e6:.3f} MHz",
+        f"occupied bandwidth (-{obw_down_db:.0f} dB, {obw_smooth_khz:.0f} kHz-smoothed peak): "
+        f"{r['obw_hz']/1e6:.3f} MHz centered at {r['obw_center_hz']/1e6:.3f} MHz "
+        f"({r['obw_low_hz']/1e6:.3f} to {r['obw_high_hz']/1e6:.3f} MHz)",
+    ]
+    if obw_smooth_khz > 0 and abs(r['raw_peak_freq_hz'] - r['obw_center_hz']) > r['obw_hz']:
+        lines.append("  note: the raw peak is well outside the occupied-bandwidth region -- likely a narrow "
+                      "spur/CW tone (e.g. LO leakage) separate from the main occupied channel")
+    return lines
+
+
+def draw_welch(fig, r, fc, obw_down_db, overlap, window, title):
+    freqs_mhz = (r['freqs'] + fc) / 1e6
+    ax = fig.subplots(1, 1)
+    ax.plot(freqs_mhz, r['psd_db'], lw=0.9, color='C0')
+    ax.axhline(r['noise_floor_db'], color='0.5', ls='--', lw=0.8,
+               label=f"noise floor ({r['noise_floor_db']:.1f} dB/Hz)")
+    ax.axvspan(r['obw_low_hz'] / 1e6, r['obw_high_hz'] / 1e6, color='C3', alpha=0.15,
+               label=f"occupied BW: {r['obw_hz']/1e6:.2f} MHz (-{obw_down_db:.0f} dB, smoothed peak)")
+    if abs(r['raw_peak_freq_hz'] - r['obw_center_hz']) > r['obw_hz']:
+        ax.axvline(r['raw_peak_freq_hz'] / 1e6, color='C1', ls=':', lw=1.0,
+                   label=f"raw peak (likely a spur): {r['raw_peak_freq_hz']/1e6:.3f} MHz")
+    ax.set_xlabel('Frequency (MHz)' if fc else 'Frequency offset (MHz)')
+    ax.set_ylabel('PSD (dB/Hz)')
+    ax.set_title(title)
+    ax.legend(loc='upper right', fontsize=9)
+    fig.tight_layout()
+
+
 def main():
     ap = argparse.ArgumentParser(
         description='Welch PSD estimate (occupied bandwidth, noise floor) for a segment of a SigMF IQ file.')
@@ -108,61 +176,29 @@ def main():
     iq = load_iq_segment(in_path, args.offset, nsamp, datatype)
     nsamp = iq.size
 
-    nperseg = min(args.nperseg, nsamp)
-    noverlap = int(nperseg * args.overlap)
-    freqs, psd = welch(iq, fs=fs, window=args.window, nperseg=nperseg,
-                        noverlap=noverlap, return_onesided=False, scaling='density')
-    freqs = np.fft.fftshift(freqs)
-    psd = np.fft.fftshift(psd)
-    psd_db = 10 * np.log10(psd + 1e-20)
-    freqs_mhz = (freqs + fc) / 1e6
+    r = compute_welch(iq, fs, fc, args.nperseg, args.overlap, args.window,
+                       args.obw_down_db, args.obw_smooth_khz)
 
-    noise_floor_db = float(np.percentile(psd_db, 20))
-    raw_peak_db = float(psd_db.max())
-    raw_peak_freq_hz = float(freqs[np.argmax(psd_db)] + fc)
-    obw_hz, lo_hz, hi_hz = occupied_bandwidth(freqs, psd_db, args.obw_down_db, args.obw_smooth_khz * 1e3)
-    obw_center_hz = (lo_hz + hi_hz) / 2 + fc
-    n_segments = 1 + (nsamp - nperseg) // (nperseg - noverlap) if nsamp > nperseg else 1
-
-    print(f"segment: {nsamp} samples ({nsamp/fs*1e3:.3f} ms) at fs={fs/1e6:.3f} Msps, fc={fc/1e6:.3f} MHz")
-    print(f"Welch: nperseg={nperseg} ({nperseg/fs*1e6:.1f} us/segment, {fs/nperseg/1e3:.2f} kHz resolution), "
-          f"~{n_segments} averaged segments")
-    print(f"noise floor (20th pct): {noise_floor_db:.2f} dB/Hz")
-    print(f"raw peak (unsmoothed, single bin): {raw_peak_db:.2f} dB/Hz at {raw_peak_freq_hz/1e6:.3f} MHz")
-    print(f"occupied bandwidth (-{args.obw_down_db:.0f} dB, {args.obw_smooth_khz:.0f} kHz-smoothed peak): "
-          f"{obw_hz/1e6:.3f} MHz centered at {obw_center_hz/1e6:.3f} MHz "
-          f"({(lo_hz+fc)/1e6:.3f} to {(hi_hz+fc)/1e6:.3f} MHz)")
-    if args.obw_smooth_khz > 0 and abs(raw_peak_freq_hz - obw_center_hz) > obw_hz:
-        print(f"  note: the raw peak is well outside the occupied-bandwidth region -- likely a narrow "
-              f"spur/CW tone (e.g. LO leakage) separate from the main occupied channel")
+    for line in summary_lines(r, fs, fc, args.window, args.obw_down_db, args.obw_smooth_khz):
+        print(line)
 
     with open(json_path, 'w') as jf:
         json.dump({
             'input': str(in_path), 'offset': args.offset, 'nsamp': nsamp,
-            'fs': fs, 'fc': fc, 'nperseg': nperseg, 'noverlap': noverlap, 'window': args.window,
-            'noise_floor_db': noise_floor_db,
-            'raw_peak_db': raw_peak_db, 'raw_peak_freq_hz': raw_peak_freq_hz,
+            'fs': fs, 'fc': fc, 'nperseg': r['nperseg'], 'noverlap': r['noverlap'], 'window': args.window,
+            'noise_floor_db': r['noise_floor_db'],
+            'raw_peak_db': r['raw_peak_db'], 'raw_peak_freq_hz': r['raw_peak_freq_hz'],
             'obw_down_db': args.obw_down_db, 'obw_smooth_khz': args.obw_smooth_khz,
-            'occupied_bandwidth_hz': float(obw_hz), 'occupied_center_hz': float(obw_center_hz),
-            'occupied_low_hz': float(lo_hz + fc), 'occupied_high_hz': float(hi_hz + fc),
+            'occupied_bandwidth_hz': r['obw_hz'], 'occupied_center_hz': r['obw_center_hz'],
+            'occupied_low_hz': r['obw_low_hz'], 'occupied_high_hz': r['obw_high_hz'],
         }, jf, indent=2)
     print(f'wrote {json_path}')
 
-    plt.figure(figsize=(10, 5))
-    plt.plot(freqs_mhz, psd_db, lw=0.9, color='C0')
-    plt.axhline(noise_floor_db, color='0.5', ls='--', lw=0.8,
-                label=f'noise floor ({noise_floor_db:.1f} dB/Hz)')
-    plt.axvspan((lo_hz + fc) / 1e6, (hi_hz + fc) / 1e6, color='C3', alpha=0.15,
-                label=f'occupied BW: {obw_hz/1e6:.2f} MHz (-{args.obw_down_db:.0f} dB, smoothed peak)')
-    if abs(raw_peak_freq_hz - obw_center_hz) > obw_hz:
-        plt.axvline(raw_peak_freq_hz / 1e6, color='C1', ls=':', lw=1.0,
-                    label=f'raw peak (likely a spur): {raw_peak_freq_hz/1e6:.3f} MHz')
-    plt.xlabel('Frequency (MHz)' if fc else 'Frequency offset (MHz)')
-    plt.ylabel('PSD (dB/Hz)')
-    plt.title(f'Welch PSD -- {in_path.name}\n(nperseg={nperseg}, overlap={args.overlap:.0%}, window={args.window})')
-    plt.legend(loc='upper right', fontsize=9)
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=130)
+    fig = plt.figure(figsize=(10, 5))
+    title = (f'Welch PSD -- {in_path.name}\n'
+             f'(nperseg={r["nperseg"]}, overlap={args.overlap:.0%}, window={args.window})')
+    draw_welch(fig, r, fc, args.obw_down_db, args.overlap, args.window, title)
+    fig.savefig(out_path, dpi=130)
     print(f'saved {out_path}')
 
 

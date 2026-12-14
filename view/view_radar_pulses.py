@@ -22,7 +22,11 @@ from pathlib import Path
 
 import numpy as np
 import matplotlib
-matplotlib.use('Agg')
+if __name__ == '__main__':
+    # Only force a headless backend for standalone CLI use. Imported as a
+    # module (e.g. by sycl_dsp_gui.py), the backend the importer already
+    # selected is left alone.
+    matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 from view_iq_snapshot import load_sigmf_meta, load_iq_segment, time_axis, compute_fft_db
@@ -147,6 +151,55 @@ def run_from_raw(in_path, args):
     return iq, envelope, rising, falling, threshold, stats, fs, fc, args.offset, nsamp, out_path, in_path.name
 
 
+def draw_radar(fig, iq, envelope, rising, falling, threshold, stats, fs, fc, nsamp, title):
+    """Draw the FFT/envelope+pulses/I-Q/parameters four-panel layout onto
+    `fig`. Shared by the CLI's savefig path and sycl_dsp_gui.py."""
+    freqs, mag_db = compute_fft_db(iq, fs, fc)
+    t, t_label = time_axis(nsamp, fs)
+
+    ax_fft, ax_env, ax_iq, ax_text = fig.subplots(1, 4)
+
+    ax_fft.plot(freqs, mag_db, lw=0.9, color='C0')
+    ax_fft.set_xlabel('Frequency (MHz)' if fc else 'Frequency offset (MHz)')
+    ax_fft.set_ylabel('Magnitude (dB)')
+    ax_fft.set_title('FFT spectrum')
+
+    ax_env.plot(t, envelope, lw=0.7, color='C0')
+    ax_env.axhline(threshold, color='0.5', lw=0.8, ls='--', label='threshold')
+    for r, f in zip(rising, falling):
+        ax_env.axvspan(t[r], t[f - 1], color='C3', alpha=0.25, lw=0)
+    ax_env.set_xlabel(t_label)
+    ax_env.set_ylabel('Amplitude (envelope)')
+    ax_env.set_title(f'Pulse train ({stats["n_pulses"]} detected)')
+    ax_env.legend(loc='upper right', fontsize=8)
+
+    ax_iq.scatter(iq.real, iq.imag, s=3, alpha=0.2, color='C0', edgecolors='none')
+    ax_iq.set_xlabel('I'); ax_iq.set_ylabel('Q'); ax_iq.set_title('I/Q')
+    ax_iq.set_aspect('equal', adjustable='box')
+    ax_iq.axhline(0, color='0.8', lw=0.6, zorder=0)
+    ax_iq.axvline(0, color='0.8', lw=0.6, zorder=0)
+
+    ax_text.axis('off')
+    lines = [f"Pulses: {stats['n_pulses']}"]
+    if stats['n_pulses']:
+        lines.append(f"Width: {format_duration(stats['pulse_width_mean_s'])}")
+        lines.append(f"  (+/- {format_duration(stats['pulse_width_std_s'])})")
+    if stats['pri_mean_s'] is not None:
+        lines.append(f"PRI: {format_duration(stats['pri_mean_s'])}")
+        lines.append(f"  (+/- {format_duration(stats['pri_std_s'])})")
+        lines.append(f"PRF: {stats['prf_hz']:.1f} Hz")
+        lines.append(f"Duty cycle: {stats['duty_cycle']*100:.2f}%")
+    else:
+        lines.append('(need >=2 pulses')
+        lines.append(' for PRI/PRF)')
+    ax_text.text(0.02, 0.95, '\n'.join(lines), transform=ax_text.transAxes,
+                 va='top', ha='left', fontsize=11, family='monospace')
+    ax_text.set_title('Extracted parameters')
+
+    fig.suptitle(title)
+    fig.tight_layout()
+
+
 def main():
     ap = argparse.ArgumentParser(description='Pulse-train analysis (width/PRI/PRF) for a RADAR-like SigMF IQ capture.')
     ap.add_argument('input', help='SigMF IQ file (.sigmf-data or raw ci16_le/cf32_le), '
@@ -188,51 +241,10 @@ def main():
         print('  fewer than 2 pulses in this segment -- cannot compute PRI; try a longer --duration')
 
     # --- Plot: FFT | envelope+pulses | I/Q | extracted-parameters text ---
-    freqs, mag_db = compute_fft_db(iq, fs, fc)
-    t, t_label = time_axis(nsamp, fs)
-
-    fig, (ax_fft, ax_env, ax_iq, ax_text) = plt.subplots(1, 4, figsize=(20, 5))
-
-    ax_fft.plot(freqs, mag_db, lw=0.9, color='C0')
-    ax_fft.set_xlabel('Frequency (MHz)' if fc else 'Frequency offset (MHz)')
-    ax_fft.set_ylabel('Magnitude (dB)')
-    ax_fft.set_title('FFT spectrum')
-
-    ax_env.plot(t, envelope, lw=0.7, color='C0')
-    ax_env.axhline(threshold, color='0.5', lw=0.8, ls='--', label='threshold')
-    for r, f in zip(rising, falling):
-        ax_env.axvspan(t[r], t[f - 1], color='C3', alpha=0.25, lw=0)
-    ax_env.set_xlabel(t_label)
-    ax_env.set_ylabel('Amplitude (envelope)')
-    ax_env.set_title(f'Pulse train ({stats["n_pulses"]} detected)')
-    ax_env.legend(loc='upper right', fontsize=8)
-
-    ax_iq.scatter(iq.real, iq.imag, s=3, alpha=0.2, color='C0', edgecolors='none')
-    ax_iq.set_xlabel('I'); ax_iq.set_ylabel('Q'); ax_iq.set_title('I/Q')
-    ax_iq.set_aspect('equal', adjustable='box')
-    ax_iq.axhline(0, color='0.8', lw=0.6, zorder=0)
-    ax_iq.axvline(0, color='0.8', lw=0.6, zorder=0)
-
-    ax_text.axis('off')
-    lines = [f"Pulses: {stats['n_pulses']}"]
-    if stats['n_pulses']:
-        lines.append(f"Width: {format_duration(stats['pulse_width_mean_s'])}")
-        lines.append(f"  (+/- {format_duration(stats['pulse_width_std_s'])})")
-    if stats['pri_mean_s'] is not None:
-        lines.append(f"PRI: {format_duration(stats['pri_mean_s'])}")
-        lines.append(f"  (+/- {format_duration(stats['pri_std_s'])})")
-        lines.append(f"PRF: {stats['prf_hz']:.1f} Hz")
-        lines.append(f"Duty cycle: {stats['duty_cycle']*100:.2f}%")
-    else:
-        lines.append('(need >=2 pulses')
-        lines.append(' for PRI/PRF)')
-    ax_text.text(0.02, 0.95, '\n'.join(lines), transform=ax_text.transAxes,
-                 va='top', ha='left', fontsize=11, family='monospace')
-    ax_text.set_title('Extracted parameters')
-
-    fig.suptitle(f'{title_name}  (offset={offset}, nsamp={nsamp}, fs={fs:.0f}, fc={fc:.0f})')
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=130)
+    fig = plt.figure(figsize=(20, 5))
+    draw_radar(fig, iq, envelope, rising, falling, threshold, stats, fs, fc, nsamp,
+               f'{title_name}  (offset={offset}, nsamp={nsamp}, fs={fs:.0f}, fc={fc:.0f})')
+    fig.savefig(out_path, dpi=130)
     print(f'saved {out_path}')
 
 

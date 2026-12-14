@@ -42,6 +42,8 @@ understand *why*, not just *how to run it*.
   (width/PRI/PRF/duty cycle)
 - An interactive, no-server spectrogram viewer (pan/zoom/measure/filter,
   bounded to the visible viewport regardless of file size)
+- A unified GUI launcher (`view/sycl_dsp_gui.py`) that runs any of the
+  tools above against a chosen file from one window
 - USM memory management, in-order queues, cooperative work-items, local
   memory, and a hand-written radix-2 Cooley-Tukey FFT (validated against a
   naive DFT) — the SYCL fundamentals the pipeline above is built from
@@ -108,6 +110,21 @@ minutes.
 to 0 (pass `--fc HZ` if you know the exact center frequency). `--datatype`
 defaults to `ci16_le` (values must fit a signed 16-bit range — pass
 `--datatype cf32_le` if not).
+
+## Unified GUI launcher
+
+Once you have a SigMF file, `view/sycl_dsp_gui.py` is a single entry point
+for all four RF-exploration tools below, instead of remembering each one's
+own CLI invocation: point it at a file once, then click to run the
+spectrogram explorer, IQ snapshot, Welch PSD, or radar pulse-train
+detection against it. The GPU-backed tools (spectrogram, radar pulses) are
+run as a subprocess — building them via `make` first if needed — and their
+output is cached (by filename) so clicking the same tool again doesn't
+re-run the GPU step; the NumPy/SciPy-only tools (IQ snapshot, Welch PSD)
+run in-process. Each tool still works exactly as documented below when run
+directly — this just orchestrates the same binaries/scripts.
+
+    python3 view/sycl_dsp_gui.py path/to/recording.sigmf-data
 
 ## Quick start: IQ file -> spectrogram image
 
@@ -291,6 +308,10 @@ adds `$ACPP_HOME/bin`; override `ACPP_HOME` for a non-default install).
   need it
 
 ## Programs
+
+| File | Description |
+|------|-------------|
+| `view/sycl_dsp_gui.py` | Unified launcher: pick a file once, run any tool below against it from one window |
 
 **General-purpose IQ -> spectrogram pipeline** (works on any SigMF capture,
 regardless of which instrument produced it):

@@ -256,7 +256,7 @@ def fmt_freq(mhz):
 
 
 class Viewer:
-    def __init__(self, store, max_time_px, max_freq_px, max_source_cells):
+    def __init__(self, store, max_time_px, max_freq_px, max_source_cells, fig=None):
         self.store = store
         self.max_time_px = max_time_px
         self.max_freq_px = max_freq_px
@@ -269,7 +269,11 @@ class Viewer:
         self.measure_points = []
         self._updating = False
 
-        self.fig = plt.figure(figsize=(13, 7))
+        # A caller that wants this view embedded in its own window (e.g.
+        # sycl_dsp_gui.py, which keeps a launcher window alive alongside
+        # tool windows) passes its own, already-created figure; standalone
+        # CLI use creates one here exactly as before.
+        self.fig = fig if fig is not None else plt.figure(figsize=(13, 7))
         self.ax = self.fig.add_axes([0.08, 0.13, 0.72, 0.80])
         self.ax.set_xlabel('Time (s)')
         self.ax.set_ylabel('Frequency (MHz)' if store.fc else 'Frequency offset (MHz)')

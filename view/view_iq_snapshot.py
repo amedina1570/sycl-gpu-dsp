@@ -10,7 +10,11 @@ from pathlib import Path
 
 import numpy as np
 import matplotlib
-matplotlib.use('Agg')
+if __name__ == '__main__':
+    # Only force a headless backend for standalone CLI use. Imported as a
+    # module (e.g. by sycl_dsp_gui.py), the backend the importer already
+    # selected is left alone.
+    matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 
@@ -84,33 +88,14 @@ def compute_fft_db(iq, fs, fc):
     return freqs_mhz, mag_db
 
 
-def main():
-    ap = argparse.ArgumentParser(description='FFT + time-domain + I/Q quick-look plot for a SigMF IQ file.')
-    ap.add_argument('input', help='SigMF IQ file (.sigmf-data or raw ci16_le/cf32_le)')
-    ap.add_argument('--offset', type=int, default=0, help='starting sample (complex samples, default 0)')
-    ap.add_argument('--nsamp', type=int, default=4096, help='number of complex samples to plot (default 4096)')
-    ap.add_argument('--fs', type=float, default=None, help='sample rate in Hz (default: from .sigmf-meta, else 20e6)')
-    ap.add_argument('--fc', type=float, default=None, help='center frequency in Hz (default: from .sigmf-meta, else 0)')
-    ap.add_argument('--datatype', default=None, help='ci16_le | cf32_le (default: from .sigmf-meta, else ci16_le)')
-    ap.add_argument('-o', '--out', default=None, help='output PNG path (default: <stem>_snapshot.png)')
-    args = ap.parse_args()
-
-    in_path = Path(args.input)
-    meta = load_sigmf_meta(in_path)
-    fs = args.fs or meta.get('fs') or 20e6
-    fc = args.fc if args.fc is not None else (meta.get('fc') or 0.0)
-    datatype = args.datatype or meta.get('datatype') or 'ci16_le'
-    out_path = args.out or f'{in_path.stem}_snapshot.png'
-
-    iq = load_iq_segment(in_path, args.offset, args.nsamp, datatype)
+def draw_snapshot(fig, iq, fs, fc, title):
+    """Draw the FFT/time-domain/I-Q three-panel layout onto `fig`. Shared by
+    the CLI's savefig path and sycl_dsp_gui.py's interactive display."""
     nsamp = iq.size
-
     freqs, mag_db = compute_fft_db(iq, fs, fc)
-
-    # --- Time domain: I and Q vs time ---
     t, t_label = time_axis(nsamp, fs)
 
-    fig, (ax_fft, ax_time, ax_iq) = plt.subplots(1, 3, figsize=(16, 5))
+    ax_fft, ax_time, ax_iq = fig.subplots(1, 3)
 
     ax_fft.plot(freqs, mag_db, lw=0.9, color='C0')
     ax_fft.set_xlabel('Frequency (MHz)' if fc else 'Frequency offset (MHz)')
@@ -132,9 +117,35 @@ def main():
     ax_iq.axhline(0, color='0.8', lw=0.6, zorder=0)
     ax_iq.axvline(0, color='0.8', lw=0.6, zorder=0)
 
-    fig.suptitle(f'{in_path.name}  (offset={args.offset}, nsamp={nsamp}, fs={fs:.0f}, fc={fc:.0f})')
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=130)
+    fig.suptitle(title)
+    fig.tight_layout()
+
+
+def main():
+    ap = argparse.ArgumentParser(description='FFT + time-domain + I/Q quick-look plot for a SigMF IQ file.')
+    ap.add_argument('input', help='SigMF IQ file (.sigmf-data or raw ci16_le/cf32_le)')
+    ap.add_argument('--offset', type=int, default=0, help='starting sample (complex samples, default 0)')
+    ap.add_argument('--nsamp', type=int, default=4096, help='number of complex samples to plot (default 4096)')
+    ap.add_argument('--fs', type=float, default=None, help='sample rate in Hz (default: from .sigmf-meta, else 20e6)')
+    ap.add_argument('--fc', type=float, default=None, help='center frequency in Hz (default: from .sigmf-meta, else 0)')
+    ap.add_argument('--datatype', default=None, help='ci16_le | cf32_le (default: from .sigmf-meta, else ci16_le)')
+    ap.add_argument('-o', '--out', default=None, help='output PNG path (default: <stem>_snapshot.png)')
+    args = ap.parse_args()
+
+    in_path = Path(args.input)
+    meta = load_sigmf_meta(in_path)
+    fs = args.fs or meta.get('fs') or 20e6
+    fc = args.fc if args.fc is not None else (meta.get('fc') or 0.0)
+    datatype = args.datatype or meta.get('datatype') or 'ci16_le'
+    out_path = args.out or f'{in_path.stem}_snapshot.png'
+
+    iq = load_iq_segment(in_path, args.offset, args.nsamp, datatype)
+    nsamp = iq.size
+
+    fig = plt.figure(figsize=(16, 5))
+    draw_snapshot(fig, iq, fs, fc,
+                  f'{in_path.name}  (offset={args.offset}, nsamp={nsamp}, fs={fs:.0f}, fc={fc:.0f})')
+    fig.savefig(out_path, dpi=130)
     print(f'saved {out_path}')
 
 
