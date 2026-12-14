@@ -118,12 +118,16 @@ for all four RF-exploration tools below, instead of remembering each one's
 own CLI invocation: type a path or click **Browse...** to pick a file (a
 native file picker via tkinter), then click to run the spectrogram
 explorer, IQ snapshot, Welch PSD, or radar pulse-train detection against
-it. The GPU-backed tools (spectrogram, radar pulses) are
-run as a subprocess — building them via `make` first if needed — and their
-output is cached (by filename) so clicking the same tool again doesn't
-re-run the GPU step; the NumPy/SciPy-only tools (IQ snapshot, Welch PSD)
-run in-process. Each tool still works exactly as documented below when run
-directly — this just orchestrates the same binaries/scripts.
+it. The GPU-backed tools (spectrogram, radar pulses) are run as a
+subprocess — building them via `make` first if needed — with its output
+streamed into the status console line by line as it happens (so a large
+file's GPU pass shows its own progress instead of the window just sitting
+there looking frozen); their output is also cached (by filename) so
+clicking the same tool again doesn't re-run the GPU step. The buttons
+disable themselves while a GPU pass is running. The NumPy/SciPy-only tools
+(IQ snapshot, Welch PSD) run in-process. Each tool still works exactly as
+documented below when run directly — this just orchestrates the same
+binaries/scripts.
 
     python3 view/sycl_dsp_gui.py path/to/recording.sigmf-data
 

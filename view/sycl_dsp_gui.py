@@ -14,9 +14,12 @@
 # Usage: ./view/sycl_dsp_gui.py [input-file]
 import argparse
 import os
+import queue
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import traceback
 from pathlib import Path
 
@@ -40,6 +43,8 @@ BORDER = '#c2c2c2'         # hairline borders
 ACCENT = '#257de0'         # categorical slot 1 -- buttons, active state
 ACCENT_HOVER = '#dbe9fb'
 ERROR = '#dc3c3d'          # status palette: critical
+
+ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 
 
 def _patch_textbox_resize_bug():
@@ -92,6 +97,9 @@ class Launcher:
     def __init__(self, initial_input=None):
         self.env = acpp_env()
         self.tool_figs = []  # keep references so figures aren't garbage-collected
+        self._timers = []    # keep references so running timers aren't garbage-collected
+        self._status_lines = ['Ready.']
+        self._busy = False
 
         self.fig = plt.figure(figsize=(10, 7.6))
         self.fig.patch.set_facecolor(PAGE)
@@ -142,8 +150,8 @@ class Launcher:
         for s in status_box.spines.values():
             s.set_color(BORDER)
         status_box.set_xticks([]); status_box.set_yticks([])
-        self.status = status_box.text(0.025, 0.92, 'Ready.', fontsize=9, family='monospace',
-                                       va='top', ha='left', wrap=True, color=INK,
+        self.status = status_box.text(0.025, 0.96, 'Ready.', fontsize=9, family='monospace',
+                                       va='top', ha='left', wrap=True, color=INK, clip_on=True,
                                        transform=status_box.transAxes)
 
     # -- widget styling helpers ------------------------------------------
@@ -195,11 +203,36 @@ class Launcher:
             self.set_status(f'selected {path}')
 
     # -- helpers --------------------------------------------------------
+    STATUS_SCROLLBACK = 18  # roughly what the status panel's height fits
+
     def set_status(self, text, ok=True):
-        self.status.set_text(text)
+        """Replace the status console with a single line -- the result of
+        something that already finished (or an immediate validation
+        error)."""
+        self._status_lines = [text]
+        self._redraw_status(ok)
+
+    def append_status(self, text, ok=True):
+        """Add a line to the status console without clearing what's there --
+        used while a subprocess is streaming output, so a long-running GPU
+        pass shows its own progress instead of the window just looking
+        frozen until it's done."""
+        self._status_lines.append(text)
+        self._status_lines = self._status_lines[-self.STATUS_SCROLLBACK:]
+        self._redraw_status(ok)
+
+    def _redraw_status(self, ok):
+        self.status.set_text('\n'.join(self._status_lines))
         self.status.set_color(INK if ok else ERROR)
         self.fig.canvas.draw_idle()
         self.fig.canvas.flush_events()
+
+    def set_buttons_enabled(self, enabled):
+        for btn in self.buttons:
+            btn.set_active(enabled)
+            btn.ax.set_facecolor('#eaf1fc' if enabled else '#e8e8e8')
+            btn.label.set_color(ACCENT if enabled else '0.6')
+        self.fig.canvas.draw_idle()
 
     def resolve_input(self):
         text = self.input_box.text.strip()
@@ -228,22 +261,85 @@ class Launcher:
         work_dir.mkdir(parents=True, exist_ok=True)
         return work_dir / in_path.stem
 
-    def build_binary(self, name):
-        """`make`'s own binary auto-detects and is a no-op when already
-        up to date, same as run_iq2spectrogram.sh."""
-        result = subprocess.run(
-            ['make', '-C', str(ROOT), f'build/{name}'],
-            env=self.env, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(f'failed to build {name}:\n{result.stdout}\n{result.stderr}')
+    def run_pipeline(self, steps, on_success, on_fail=None):
+        """Run a sequence of commands (e.g. `make build/x` then `build/x
+        ...`) without blocking the GUI event loop: each command's
+        stdout/stderr streams into the status console line-by-line as it
+        arrives, instead of the window just sitting there looking frozen
+        until a long GPU pass finishes. A background thread only reads the
+        subprocess's pipe -- it never touches the canvas; a matplotlib
+        timer polls a queue on the GUI thread and does the actual status
+        update/redraw, which is the only thread-safe way to do this across
+        backends (Qt/Tk/GTK all have their own event loop the timer hooks
+        into). Calls on_success() once every step exits 0, else on_fail(
+        returncode) on the first non-zero exit (or failure to even start).
+        """
+        remaining = list(steps)
 
-    def run_gpu_tool(self, name, args):
-        self.build_binary(name)
-        result = subprocess.run(
-            [str(BUILD / name), *args], env=self.env, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(f'{name} failed:\n{result.stdout}\n{result.stderr}')
-        return result.stdout
+        def run_next():
+            if not remaining:
+                on_success()
+                return
+            args = remaining.pop(0)
+            self.append_status(f'$ {" ".join(args)}')
+            try:
+                proc = subprocess.Popen(args, env=self.env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True, bufsize=1)
+            except OSError as e:
+                self.append_status(f'error: failed to start {args[0]}: {e}', ok=False)
+                if on_fail:
+                    on_fail(-1)
+                return
+
+            line_queue = queue.Queue()
+
+            def reader():
+                for line in proc.stdout:
+                    line_queue.put(line.rstrip('\n'))
+                line_queue.put(None)  # sentinel: stdout closed
+
+            threading.Thread(target=reader, daemon=True).start()
+
+            timer = self.fig.canvas.new_timer(interval=80)
+            self._timers.append(timer)
+            state = {'eof': False}
+
+            def poll():
+                while True:
+                    try:
+                        line = line_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if line is None:
+                        state['eof'] = True
+                        break
+                    line = ANSI_ESCAPE_RE.sub('', line)
+                    if line:
+                        self.append_status(line)
+                if state['eof'] and proc.poll() is not None:
+                    timer.stop()
+                    self._timers.remove(timer)
+                    if proc.returncode == 0:
+                        run_next()
+                    else:
+                        self.append_status(
+                            f'error: command failed (exit {proc.returncode}): {" ".join(args)}', ok=False)
+                        if on_fail:
+                            on_fail(proc.returncode)
+
+            timer.add_callback(poll)
+            timer.start()
+
+        run_next()
+
+    def run_gpu_tool(self, name, args, on_success, on_fail=None):
+        """`make`'s own binary target auto-detects and is a no-op when
+        already up to date, same as run_iq2spectrogram.sh -- then the
+        binary itself, both streamed through run_pipeline()."""
+        self.run_pipeline(
+            [['make', '-C', str(ROOT), f'build/{name}'],
+             [str(BUILD / name), *args]],
+            on_success, on_fail)
 
     def new_fig(self, figsize, title):
         fig = plt.figure(figsize=figsize)
@@ -253,29 +349,56 @@ class Launcher:
 
     # -- tool handlers ----------------------------------------------------
     def run_spectrogram(self, _event=None):
+        if self._busy:
+            self.set_status('a tool is already running -- wait for it to finish', ok=False)
+            return
         try:
             in_path = self.resolve_input()
-            if in_path.suffix == '.json':
-                json_path = in_path
-            else:
-                prefix = self.work_prefix(in_path)
-                json_path = Path(f'{prefix}_spectrogram.json')
-                if json_path.exists():
-                    self.set_status(f'using cached spectrogram {json_path}')
-                else:
-                    self.set_status(f'running iq2spectrogram on {in_path.name} ...')
-                    self.run_gpu_tool('iq2spectrogram',
-                                       [str(in_path), '-o', str(prefix), '--no-plot'])
+        except Exception as e:
+            self.set_status(f'error: {e}', ok=False)
+            return
 
+        if in_path.suffix == '.json':
+            self._open_spectrogram(in_path)
+            return
+
+        prefix = self.work_prefix(in_path)
+        json_path = Path(f'{prefix}_spectrogram.json')
+        if json_path.exists():
+            self.set_status(f'using cached spectrogram {json_path}')
+            self._open_spectrogram(json_path)
+            return
+
+        self._busy = True
+        self.set_buttons_enabled(False)
+        self.set_status(f'running iq2spectrogram on {in_path.name} ...')
+
+        def done():
+            self._busy = False
+            self.set_buttons_enabled(True)
+            self._open_spectrogram(json_path)
+
+        def failed(_code):
+            self._busy = False
+            self.set_buttons_enabled(True)
+
+        self.run_gpu_tool('iq2spectrogram', [str(in_path), '-o', str(prefix), '--no-plot'],
+                           on_success=done, on_fail=failed)
+
+    def _open_spectrogram(self, json_path):
+        try:
             store = vspec.SpectrogramStore(json_path)
             fig = self.new_fig((13, 7), 'Spectrogram')
             vspec.Viewer(store, 1400, 900, int(96e6), fig=fig)
-            self.set_status(f'opened spectrogram explorer for {json_path}')
+            self.append_status(f'opened spectrogram explorer for {json_path}')
         except Exception as e:
-            self.set_status(f'error: {e}', ok=False)
+            self.append_status(f'error: {e}', ok=False)
             traceback.print_exc()
 
     def run_snapshot(self, _event=None):
+        if self._busy:
+            self.set_status('a tool is already running -- wait for it to finish', ok=False)
+            return
         try:
             in_path = self.resolve_input()
             offset, duration = self.read_offset_duration()
@@ -296,6 +419,9 @@ class Launcher:
             traceback.print_exc()
 
     def run_welch(self, _event=None):
+        if self._busy:
+            self.set_status('a tool is already running -- wait for it to finish', ok=False)
+            return
         try:
             in_path = self.resolve_input()
             offset, duration = self.read_offset_duration()
@@ -319,31 +445,56 @@ class Launcher:
             traceback.print_exc()
 
     def run_radar(self, _event=None):
+        if self._busy:
+            self.set_status('a tool is already running -- wait for it to finish', ok=False)
+            return
         try:
             in_path = self.resolve_input()
             offset, duration = self.read_offset_duration()
-            if in_path.suffix == '.json':
-                json_path = in_path
-            else:
-                prefix = self.work_prefix(in_path)
-                json_path = Path(f'{prefix}_radar.json')
-                if json_path.exists():
-                    self.set_status(f'using cached radar_pulses output {json_path}')
-                else:
-                    self.set_status(f'running radar_pulses on {in_path.name} ...')
-                    self.run_gpu_tool('radar_pulses',
-                                       [str(in_path), '-o', str(prefix),
-                                        '--offset', str(offset), '--duration', str(duration)])
+        except Exception as e:
+            self.set_status(f'error: {e}', ok=False)
+            return
 
+        if in_path.suffix == '.json':
+            self._open_radar(in_path)
+            return
+
+        prefix = self.work_prefix(in_path)
+        json_path = Path(f'{prefix}_radar.json')
+        if json_path.exists():
+            self.set_status(f'using cached radar_pulses output {json_path}')
+            self._open_radar(json_path)
+            return
+
+        self._busy = True
+        self.set_buttons_enabled(False)
+        self.set_status(f'running radar_pulses on {in_path.name} ...')
+
+        def done():
+            self._busy = False
+            self.set_buttons_enabled(True)
+            self._open_radar(json_path)
+
+        def failed(_code):
+            self._busy = False
+            self.set_buttons_enabled(True)
+
+        self.run_gpu_tool(
+            'radar_pulses',
+            [str(in_path), '-o', str(prefix), '--offset', str(offset), '--duration', str(duration)],
+            on_success=done, on_fail=failed)
+
+    def _open_radar(self, json_path):
+        try:
             (iq, envelope, rising, falling, threshold, stats, fs, fc,
              off, nsamp, _out_path, title_name) = vradar.run_precomputed(json_path, None)
             fig = self.new_fig((20, 5), 'Radar Pulses')
             vradar.draw_radar(fig, iq, envelope, rising, falling, threshold, stats, fs, fc, nsamp,
                                f'{title_name}  (offset={off}, nsamp={nsamp}, fs={fs:.0f}, fc={fc:.0f})')
-            self.set_status(f'{stats["n_pulses"]} pulses detected'
-                             + (f', PRF={stats["prf_hz"]:.1f} Hz' if stats.get('prf_hz') else ''))
+            self.append_status(f'{stats["n_pulses"]} pulses detected'
+                                + (f', PRF={stats["prf_hz"]:.1f} Hz' if stats.get('prf_hz') else ''))
         except Exception as e:
-            self.set_status(f'error: {e}', ok=False)
+            self.append_status(f'error: {e}', ok=False)
             traceback.print_exc()
 
 
