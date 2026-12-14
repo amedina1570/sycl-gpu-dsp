@@ -345,6 +345,16 @@ class Launcher:
         fig = plt.figure(figsize=figsize)
         fig.canvas.manager.set_window_title(title)
         self.tool_figs.append(fig)
+        # plt.figure() only auto-shows a new window when matplotlib is in
+        # "interactive mode" (plt.ion()), which this app never enables --
+        # it runs its one and only blocking plt.show() from main() before
+        # any of these figures exist. Without this, a figure created later
+        # from a button callback (even after a successful run -- the
+        # status console reports it opened) is fully rendered internally
+        # but its window is simply never mapped on screen. Figure.show()
+        # is the documented fix for exactly this "GUI app with its own
+        # already-running event loop" case.
+        fig.show(warn=False)
         return fig
 
     # -- tool handlers ----------------------------------------------------
