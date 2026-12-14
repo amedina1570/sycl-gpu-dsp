@@ -100,9 +100,16 @@ class Launcher:
         self.fig.text(0.06, 0.935, 'Unified tool launcher -- pick a file, then run a tool against it.',
                       fontsize=9.5, color=INK_SECONDARY)
 
-        self.input_box = self.labeled_box(
-            0.06, 0.845, 0.88, 0.042, 'Input file (.sigmf-data / raw IQ)',
-            initial=initial_input or '')
+        self.fig.text(0.06, 0.845 + 0.042 + self.LABEL_GAP, 'Input file (.sigmf-data / raw IQ)',
+                      fontsize=9, color=INK_SECONDARY)
+        self.input_box = TextBox(self.fig.add_axes([0.06, 0.845, 0.76, 0.042]), '',
+                                  initial=initial_input or '')
+        self.input_box.ax.set_facecolor(SURFACE)
+        for s in self.input_box.ax.spines.values():
+            s.set_color(BORDER)
+        self.input_box.text_disp.set_color(INK)
+        self.browse_button = self.styled_button(0.84, 0.845, 0.10, 0.042, 'Browse...')
+        self.browse_button.on_clicked(self.browse_file)
 
         self.offset_box = self.labeled_box(0.06, 0.745, 0.40, 0.038, 'Offset (samples)', initial='0')
         self.duration_box = self.labeled_box(0.50, 0.745, 0.40, 0.038, 'Segment duration (s)',
@@ -158,6 +165,34 @@ class Launcher:
         btn.label.set_fontweight('bold')
         btn.label.set_fontsize(10)
         return btn
+
+    def browse_file(self, _event=None):
+        """Open a native file picker (via tkinter, independent of whichever
+        matplotlib backend the figure itself is using) and fill the result
+        into the input box. tkinter ships with the stdlib but isn't
+        guaranteed to be installed/working everywhere (headless setups,
+        some minimal distros) -- fall back to a clear status message
+        rather than crashing the whole launcher."""
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except ImportError:
+            self.set_status('error: tkinter is not installed -- type the path in manually', ok=False)
+            return
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            path = filedialog.askopenfilename(
+                title='Select an IQ file',
+                filetypes=[('SigMF data', '*.sigmf-data'), ('All files', '*.*')])
+            root.destroy()
+        except Exception as e:
+            self.set_status(f'error: file picker unavailable ({e}) -- type the path in manually', ok=False)
+            return
+        if path:
+            self.input_box.set_val(path)
+            self.set_status(f'selected {path}')
 
     # -- helpers --------------------------------------------------------
     def set_status(self, text, ok=True):

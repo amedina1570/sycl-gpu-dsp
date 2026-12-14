@@ -115,9 +115,10 @@ defaults to `ci16_le` (values must fit a signed 16-bit range — pass
 
 Once you have a SigMF file, `view/sycl_dsp_gui.py` is a single entry point
 for all four RF-exploration tools below, instead of remembering each one's
-own CLI invocation: point it at a file once, then click to run the
-spectrogram explorer, IQ snapshot, Welch PSD, or radar pulse-train
-detection against it. The GPU-backed tools (spectrogram, radar pulses) are
+own CLI invocation: type a path or click **Browse...** to pick a file (a
+native file picker via tkinter), then click to run the spectrogram
+explorer, IQ snapshot, Welch PSD, or radar pulse-train detection against
+it. The GPU-backed tools (spectrogram, radar pulses) are
 run as a subprocess — building them via `make` first if needed — and their
 output is cached (by filename) so clicking the same tool again doesn't
 re-run the GPU step; the NumPy/SciPy-only tools (IQ snapshot, Welch PSD)
