@@ -14,6 +14,7 @@
 # Usage: ./view/sycl_dsp_gui.py [input-file]
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import traceback
@@ -38,7 +39,11 @@ def acpp_env():
     sourced env/acpp-env.sh first."""
     env = dict(os.environ)
     acpp_home = Path(env.get('ACPP_HOME', Path.home() / 'adaptivecpp'))
-    if not any((Path(p) / 'acpp').exists() for p in env.get('PATH', '').split(os.pathsep)):
+    # shutil.which (not a manual Path.exists() scan over PATH) because some
+    # PATH entries -- e.g. WSL's Windows interop dirs -- can be unreadable
+    # to this user and Path.exists() raises PermissionError there instead
+    # of just reporting "not found".
+    if shutil.which('acpp') is None:
         env['PATH'] = f'{acpp_home / "bin"}{os.pathsep}{env.get("PATH", "")}'
         env['LD_LIBRARY_PATH'] = f'{acpp_home / "lib"}{os.pathsep}{env.get("LD_LIBRARY_PATH", "")}'
     try:
