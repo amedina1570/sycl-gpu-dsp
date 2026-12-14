@@ -31,6 +31,36 @@ import view_spec_interactive as vspec
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / 'build'
 
+# -- palette (see dataviz skill's references/palette.md: chrome & ink roles) --
+INK = '#191919'            # primary text
+INK_SECONDARY = '#666666'  # labels, help text
+PAGE = '#f4f4f4'           # window background
+SURFACE = '#ffffff'        # input/button surfaces
+BORDER = '#c2c2c2'         # hairline borders
+ACCENT = '#257de0'         # categorical slot 1 -- buttons, active state
+ACCENT_HOVER = '#dbe9fb'
+ERROR = '#dc3c3d'          # status palette: critical
+
+
+def _patch_textbox_resize_bug():
+    """Work around a matplotlib bug (reproduced locally against the
+    installed version): TextBox._resize is wrapped with a decorator that
+    unconditionally reads `event.inaxes`, but a resize_event's event object
+    has no such attribute (only mouse/location events do) -- so resizing a
+    window with any TextBox in it prints an AttributeError traceback on
+    every resize. Harmless (matplotlib's own callback dispatch catches it
+    and just logs it, nothing crashes) but alarming and pure noise. Guard
+    it here instead of living with the spam."""
+    orig_resize = TextBox._resize
+    def safe_resize(self, event):
+        if not hasattr(event, 'inaxes'):
+            return
+        return orig_resize(self, event)
+    TextBox._resize = safe_resize
+
+
+_patch_textbox_resize_bug()
+
 
 def acpp_env():
     """Replicate env/acpp-env.sh's PATH/LD_LIBRARY_PATH additions, plus the
@@ -57,54 +87,82 @@ def acpp_env():
 
 
 class Launcher:
+    LABEL_GAP = 0.02  # vertical clearance between a label and the box/button below it
+
     def __init__(self, initial_input=None):
         self.env = acpp_env()
         self.tool_figs = []  # keep references so figures aren't garbage-collected
 
-        self.fig = plt.figure(figsize=(9, 7))
+        self.fig = plt.figure(figsize=(10, 7.6))
+        self.fig.patch.set_facecolor(PAGE)
         self.fig.canvas.manager.set_window_title('sycl-gpu-dsp -- tool launcher')
-        self.fig.text(0.06, 0.965, 'SYCL GPU DSP -- unified tool launcher',
-                      fontsize=13, fontweight='bold')
-        self.fig.text(0.06, 0.935,
-                      'Pick an input file, then run any tool below against it.',
-                      fontsize=9, color='0.35')
+        self.fig.text(0.06, 0.965, 'SYCL GPU DSP', fontsize=16, fontweight='bold', color=INK)
+        self.fig.text(0.06, 0.935, 'Unified tool launcher -- pick a file, then run a tool against it.',
+                      fontsize=9.5, color=INK_SECONDARY)
 
-        self.fig.text(0.06, 0.885, 'Input file (.sigmf-data / raw IQ):', fontsize=9)
-        self.input_box = TextBox(self.fig.add_axes([0.06, 0.85, 0.88, 0.04]), '',
-                                  initial=initial_input or '')
+        self.input_box = self.labeled_box(
+            0.06, 0.845, 0.88, 0.042, 'Input file (.sigmf-data / raw IQ)',
+            initial=initial_input or '')
 
-        self.fig.text(0.06, 0.795, 'Offset (samples)', fontsize=9)
-        self.offset_box = TextBox(self.fig.add_axes([0.06, 0.76, 0.40, 0.035]), '', initial='0')
-        self.fig.text(0.50, 0.795, 'Segment duration (s)', fontsize=9)
-        self.duration_box = TextBox(self.fig.add_axes([0.50, 0.76, 0.40, 0.035]), '', initial='0.005')
+        self.offset_box = self.labeled_box(0.06, 0.745, 0.40, 0.038, 'Offset (samples)', initial='0')
+        self.duration_box = self.labeled_box(0.50, 0.745, 0.40, 0.038, 'Segment duration (s)',
+                                              initial='0.005')
 
         buttons = [
             ('Spectrogram (interactive)', self.run_spectrogram,
-             'runs iq2spectrogram on the GPU, then opens the pan/zoom explorer'),
+             'Runs iq2spectrogram on the GPU, then opens the pan/zoom explorer.'),
             ('IQ snapshot', self.run_snapshot,
-             'FFT + time-domain + I/Q scatter for one segment (NumPy, no GPU)'),
+             'FFT + time-domain + I/Q scatter for one segment (NumPy, no GPU).'),
             ('Welch PSD', self.run_welch,
-             'averaged PSD + noise floor/occupied bandwidth (SciPy, no GPU)'),
+             'Averaged PSD + noise floor/occupied bandwidth (SciPy, no GPU).'),
             ('Radar pulses', self.run_radar,
-             'runs radar_pulses on the GPU, then plots width/PRI/PRF'),
+             'Runs radar_pulses on the GPU, then plots width/PRI/PRF.'),
         ]
         self.buttons = []
-        y = 0.68
+        y = 0.63
+        row_h = 0.105
         for label, handler, desc in buttons:
-            btn = Button(self.fig.add_axes([0.06, y, 0.40, 0.055]), label)
+            btn = self.styled_button(0.06, y, 0.40, 0.06, label)
             btn.on_clicked(handler)
             self.buttons.append(btn)
-            self.fig.text(0.50, y + 0.018, desc, fontsize=8, color='0.45', wrap=True)
-            y -= 0.09
+            self.fig.text(0.50, y + 0.038, desc, fontsize=8.5, color=INK_SECONDARY, wrap=True)
+            y -= row_h
 
-        self.fig.text(0.06, 0.29, 'Status', fontsize=10, fontweight='bold')
-        self.status = self.fig.text(0.06, 0.26, 'Ready.', fontsize=8.5, family='monospace',
-                                     va='top', wrap=True)
+        status_top = y + row_h - 0.03
+        self.fig.text(0.06, status_top, 'STATUS', fontsize=9, fontweight='bold', color=INK_SECONDARY)
+        status_box = self.fig.add_axes([0.06, 0.03, 0.88, status_top - 0.05])
+        status_box.set_facecolor(SURFACE)
+        for s in status_box.spines.values():
+            s.set_color(BORDER)
+        status_box.set_xticks([]); status_box.set_yticks([])
+        self.status = status_box.text(0.025, 0.92, 'Ready.', fontsize=9, family='monospace',
+                                       va='top', ha='left', wrap=True, color=INK,
+                                       transform=status_box.transAxes)
+
+    # -- widget styling helpers ------------------------------------------
+    def labeled_box(self, x, y, w, h, label_text, initial=''):
+        self.fig.text(x, y + h + self.LABEL_GAP, label_text, fontsize=9, color=INK_SECONDARY)
+        box = TextBox(self.fig.add_axes([x, y, w, h]), '', initial=initial)
+        box.ax.set_facecolor(SURFACE)
+        for s in box.ax.spines.values():
+            s.set_color(BORDER)
+        box.text_disp.set_color(INK)
+        return box
+
+    def styled_button(self, x, y, w, h, label):
+        btn = Button(self.fig.add_axes([x, y, w, h]), label,
+                     color='#eaf1fc', hovercolor=ACCENT_HOVER)
+        for s in btn.ax.spines.values():
+            s.set_color(ACCENT)
+        btn.label.set_color(ACCENT)
+        btn.label.set_fontweight('bold')
+        btn.label.set_fontsize(10)
+        return btn
 
     # -- helpers --------------------------------------------------------
     def set_status(self, text, ok=True):
         self.status.set_text(text)
-        self.status.set_color('black' if ok else 'firebrick')
+        self.status.set_color(INK if ok else ERROR)
         self.fig.canvas.draw_idle()
         self.fig.canvas.flush_events()
 
