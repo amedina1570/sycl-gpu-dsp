@@ -23,13 +23,33 @@ import threading
 import traceback
 from pathlib import Path
 
+# Prefer XWayland over Qt's native Wayland platform plugin: mixing vispy's
+# OpenGL canvas (view_spec_vispy.py) with ordinary Qt widgets in the same
+# top-level window is unreliable there -- the window can show but its
+# widgets don't pick up mouse/keyboard focus properly, a sibling WSLg quirk
+# to the one b9391b7 fixed for matplotlib figures. Only kicks in when a
+# Wayland session is actually running and an X11 display is also available
+# to fall back to (WSLg bundles XWayland) -- leaves pure-X11, Windows,
+# macOS and no-XWayland setups untouched, and never overrides an explicit
+# user choice.
+if 'QT_QPA_PLATFORM' not in os.environ and os.environ.get('WAYLAND_DISPLAY') and os.environ.get('DISPLAY'):
+    os.environ['QT_QPA_PLATFORM'] = 'xcb'
+
 import matplotlib.pyplot as plt
 from matplotlib.widgets import TextBox, Button
 
 import view_iq_snapshot as vsnap
 import view_welch as vwelch
 import view_radar_pulses as vradar
-import view_spec_interactive as vspec
+# view_spec_vispy is imported lazily, inside _open_spectrogram, not here:
+# importing it calls vispy.use(app='pyqt6'), which eagerly constructs
+# vispy's Qt ApplicationBackend. Doing that before this launcher's own
+# QApplication exists (i.e. at module-import time, before Launcher() ever
+# creates a Figure) left every button in the launcher -- including ones
+# with no GPU/vispy involvement at all, like Browse -- unresponsive to
+# clicks. Deferring the import until the Spectrogram tool is actually
+# opened keeps the other tools working regardless of what in vispy's Qt
+# setup is causing that.
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / 'build'
@@ -97,6 +117,7 @@ class Launcher:
     def __init__(self, initial_input=None):
         self.env = acpp_env()
         self.tool_figs = []  # keep references so figures aren't garbage-collected
+        self.tool_windows = []  # same, for native Qt windows (e.g. the VisPy spectrogram viewer)
         self._timers = []    # keep references so running timers aren't garbage-collected
         self._status_lines = ['Ready.']
         self._busy = False
@@ -397,9 +418,18 @@ class Launcher:
 
     def _open_spectrogram(self, json_path):
         try:
+            import view_spec_vispy as vspec
             store = vspec.SpectrogramStore(json_path)
-            fig = self.new_fig((13, 7), 'Spectrogram')
-            vspec.Viewer(store, 1400, 900, int(96e6), fig=fig)
+            # Own top-level Qt window, not a new_fig() matplotlib figure --
+            # the GPU-accelerated viewer owns a VisPy canvas, not a Figure.
+            # Shares this app's already-running QApplication (matplotlib's
+            # qtagg backend created it), so no second event loop is needed.
+            win = vspec.VispyViewerWindow(store, 1400, 900, int(96e6))
+            win.setWindowTitle(f'Spectrogram (GPU) -- {json_path.name}')
+            self.tool_windows.append(win)
+            win.show()
+            win.raise_()
+            win.activateWindow()
             self.append_status(f'opened spectrogram explorer for {json_path}')
         except Exception as e:
             self.append_status(f'error: {e}', ok=False)

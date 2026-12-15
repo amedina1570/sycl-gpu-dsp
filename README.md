@@ -199,6 +199,16 @@ The cache is saved next to the sidecar as
 Use `--overview-reduce peak` when you specifically want a peak-preserving
 cache for burst hunting.
 
+`view/view_spec_vispy.py` is the same tool on a GPU-accelerated VisPy/Qt
+canvas instead of matplotlib -- same CLI flags, same keyboard shortcuts,
+pan/zoom is an OpenGL texture transform instead of a CPU re-raster:
+
+    python3 view/view_spec_vispy.py recording_spectrogram.json
+
+This is what `sycl_dsp_gui.py`'s Spectrogram button opens. It also has a
+"Live Stream (SM200B)" button, staged for a future live-capture roadmap
+item -- clicking it today just reports that it isn't wired up yet.
+
 ### Quick-look: FFT + time domain + I/Q
 
 For sanity-checking a capture without running the full spectrogram
@@ -308,6 +318,11 @@ adds `$ACPP_HOME/bin`; override `ACPP_HOME` for a non-default install).
 - **Python 3** with `numpy` and `matplotlib` — only needed to render
   spectrogram/dedispersion/DM-search PNGs via `view/*.py` (`scipy` is
   additionally needed for `view/view_welch.py`)
+- **`PyQt6` and `vispy`** — only needed for `view/sycl_dsp_gui.py`'s
+  launcher window and `view/view_spec_vispy.py`, the GPU-accelerated
+  spectrogram viewer it opens (an OpenGL texture + pan/zoom camera,
+  instead of matplotlib's CPU-rasterized redraw); `view/view_spec_interactive.py`
+  is the plain-matplotlib equivalent and needs neither
 - **g++** with C++17 support — only needed to build the host-side unit
   tests (`tests/host/`); GPU tests and all `acpp`-compiled programs don't
   need it
@@ -329,7 +344,8 @@ regardless of which instrument produced it):
 | `src/stageC_spectrogram.cpp` | Fixed-size demo pipeline: IQ -> windowed batched cuFFT -> spectrogram |
 | `src/iq2spectrogram.cpp` | **Combined CLI**: any IQ file in -> spectrogram PNG out, streamed in bounded chunks (stages A+C+viewer) |
 | `view/view_spec.py`     | Matplotlib spectrogram viewer, memory-maps + downsamples large `.bin` output |
-| `view/view_spec_interactive.py` | No-server interactive spectrogram explorer: pan/zoom/measure/filter/jump-to-time-or-freq, bounded to the visible viewport |
+| `view/view_spec_interactive.py` | No-server interactive spectrogram explorer (matplotlib): pan/zoom/measure/filter/jump-to-time-or-freq, bounded to the visible viewport |
+| `view/view_spec_vispy.py` | Same explorer, GPU-accelerated (VisPy canvas + PyQt6): pan/zoom is a texture transform, not a CPU re-raster; opened by `sycl_dsp_gui.py`'s Spectrogram button. Has a staged "Live Stream (SM200B)" button -- not implemented yet, a placeholder for future live-capture support |
 
 **RF signal characterization** (works on any SigMF capture):
 
